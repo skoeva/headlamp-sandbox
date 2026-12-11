@@ -1,3 +1,19 @@
+/*
+Copyright 2025 The Kubernetes Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
 package serviceproxy
 
 import (
@@ -21,6 +37,21 @@ func RequestHandler(
 	w http.ResponseWriter,
 	r *http.Request,
 ) {
+	RequestHandlerWithContext(
+		kubeConfigStore, nil, unsafeUseServiceAccountToken, w, r)
+}
+
+// RequestHandlerWithContext handles a request using a context already resolved
+// by the route authentication boundary, avoiding a second global-name lookup.
+//
+//nolint:funlen // The ordering of trust checks and response headers is security-sensitive.
+func RequestHandlerWithContext(
+	kubeConfigStore kubeconfig.ContextStore,
+	resolved *kubeconfig.Context,
+	unsafeUseServiceAccountToken bool,
+	w http.ResponseWriter,
+	r *http.Request,
+) {
 	clusterName, namespace, name, requestURI := parseInfoFromRequest(r)
 
 	// Must run before anything writes to w: changing the header map after
@@ -29,10 +60,22 @@ func RequestHandler(
 	setResponseSecurityHeaders(w)
 
 	// Get the context
-	ctx, err := kubeConfigStore.GetContext(clusterName)
-	if err != nil {
-		logger.Log(logger.LevelError, nil, err, "failed to get context")
-		w.WriteHeader(http.StatusNotFound)
+	ctx := resolved
+	if ctx == nil {
+		var err error
+
+		ctx, err = kubeConfigStore.GetContext(clusterName)
+		if err != nil {
+			logger.Log(logger.LevelError, nil, err, "failed to get context")
+			w.WriteHeader(http.StatusNotFound)
+
+			return
+		}
+	}
+
+	if ctx.SharedDynamicCluster && !ctx.ForwardRequestCredentials {
+		http.Error(w, "service proxy is unavailable for an untrusted dynamic destination",
+			http.StatusForbidden)
 
 		return
 	}
@@ -41,7 +84,7 @@ func RequestHandler(
 
 	if !shouldUseUnsafeServiceAccountToken(ctx, unsafeUseServiceAccountToken) {
 		token, err := getAuthToken(r, clusterName)
-		if err != nil {
+		if err != nil && ctx.Source != kubeconfig.DynamicCluster {
 			logger.Log(logger.LevelError, nil, err, "failed to get auth token")
 			w.WriteHeader(http.StatusUnauthorized)
 
@@ -87,24 +130,20 @@ func parseInfoFromRequest(r *http.Request) (string, string, string, string) {
 }
 
 func getAuthToken(r *http.Request, clusterName string) (string, error) {
-	// Try to get token from cookie first
+	// Prefer the Authorization header. When the OIDC refresh middleware renews
+	// an expired token it sets Authorization, while the request cookie still
+	// holds the old one.
+	if bearerToken := auth.BearerTokenValue(r.Header.Get("Authorization")); bearerToken != "" {
+		return bearerToken, nil
+	}
+
+	// Fall back to the cluster cookie
 	tokenFromCookie, err := auth.GetTokenFromCookie(r, clusterName)
 	if err == nil && tokenFromCookie != "" {
 		return tokenFromCookie, nil
 	}
 
-	// Fall back to Authorization header
-	authToken := r.Header.Get("Authorization")
-	if len(authToken) == 0 {
-		return "", fmt.Errorf("unauthorized")
-	}
-
-	bearerToken := auth.BearerTokenValue(authToken)
-	if bearerToken == "" {
-		return "", fmt.Errorf("unauthorized")
-	}
-
-	return bearerToken, nil
+	return "", fmt.Errorf("unauthorized")
 }
 
 func getServiceFromCluster(
@@ -116,7 +155,15 @@ func getServiceFromCluster(
 			return nil, http.StatusUnauthorized, err
 		}
 
-		return nil, http.StatusNotFound, err
+		if errors.IsForbidden(err) {
+			return nil, http.StatusForbidden, err
+		}
+
+		if errors.IsNotFound(err) {
+			return nil, http.StatusNotFound, err
+		}
+
+		return nil, http.StatusInternalServerError, err
 	}
 
 	return ps, http.StatusOK, err

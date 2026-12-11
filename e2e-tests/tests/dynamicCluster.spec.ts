@@ -26,37 +26,7 @@ let headlampPage: HeadlampPage;
 test.beforeEach(async ({ page }) => {
   headlampPage = new HeadlampPage(page);
 
-  // Navigate to the test cluster page
-  await headlampPage.navigateTopage('/c/test');
-
-  // Authenticate only when the auth page appears (e.g. minikube with token auth).
-  // Use a short wait to avoid racing page hydration in slower environments.
-  const authHeader = page.locator('h1:has-text("Authentication")');
-  const hasAuthPage = await authHeader
-    .waitFor({ state: 'visible', timeout: 2000 })
-    .then(() => true)
-    .catch(() => false);
-  if (hasAuthPage) {
-    await headlampPage.authenticate(process.env.HEADLAMP_TEST_TOKEN);
-  }
-});
-
-test('There is cluster choose button and test cluster is selected', async () => {
-  await headlampPage.pageLocatorContent(
-    'button:has-text("Our Cluster Chooser button. Cluster: test")',
-    'Our Cluster Chooser button. Cluster: test'
-  );
-});
-
-test('Store modified kubeconfig to IndexDB and check if present', async ({ page }) => {
-  const base64EncodedKubeconfig = await getBase64EncodedKubeconfig();
-  await saveKubeconfigToIndexDB(page, base64EncodedKubeconfig);
-  await page.waitForLoadState('load');
-
-  const storedKubeconfig = await getKubeconfigFromIndexDB(page);
-  await page.waitForLoadState('load');
-
-  expect(storedKubeconfig).not.toBeNull();
+  await headlampPage.navigateToCluster('test', process.env.HEADLAMP_TEST_TOKEN);
 });
 
 test('parseKubeConfig endpoint accepts kubeconfigs array format', async ({ page }) => {
@@ -115,6 +85,7 @@ test('stateless cluster loads without errors after storing kubeconfig', async ({
 
   // Step 1: Store kubeconfig in IndexedDB (simulates the user adding a cluster)
   await saveKubeconfigToIndexDB(page, base64EncodedKubeconfig);
+  expect(await getKubeconfigFromIndexDB(page)).toBe(base64EncodedKubeconfig);
 
   // Step 2: Reload to trigger stateless startup parsing flow.
   await page.reload({ waitUntil: 'load' });
@@ -132,6 +103,34 @@ test('stateless cluster loads without errors after storing kubeconfig', async ({
   );
 });
 
+test('stateless cluster requests establish a browser owner session', async ({ page }) => {
+  const base64EncodedKubeconfig = await getBase64EncodedKubeconfig();
+  const ownerSession = page.waitForResponse(
+    response =>
+      response.url().includes('/clusters/test/dynamic-owner-session') && response.status() === 204
+  );
+  // The kubeconfig's own credentials may be rejected upstream; what matters is
+  // that the retried request passes the owner check.
+  const ownedRequest = page.waitForResponse(
+    response =>
+      response.url().includes('/clusters/dummy/') &&
+      response.headers()['x-headlamp-dynamic-owner'] !== 'required'
+  );
+
+  await saveKubeconfigToIndexDB(page, base64EncodedKubeconfig);
+  await page.reload({ waitUntil: 'load' });
+  await headlampPage.navigateTopage('/c/dummy');
+
+  // A shared deployment rejects the first stateless request; the frontend
+  // then exchanges the trusted-cluster login for an owner session and retries.
+  expect((await ownerSession).status()).toBe(204);
+  await ownedRequest;
+
+  const cookies = await page.context().cookies();
+  const session = cookies.find(cookie => cookie.name === 'headlamp-dynamic-owner');
+  expect(session?.httpOnly).toBe(true);
+});
+
 test('stateless cluster can start a port forward', async ({ page }) => {
   const clusterName = 'dummy';
   const userID = 'port-forward-e2e-user';
@@ -144,6 +143,20 @@ test('stateless cluster can start a port forward', async ({ page }) => {
 
   const result = await page.evaluate(
     async ({ cluster, kubeconfig, id, user }) => {
+      // Shared deployments scope stateless clusters to an owner session
+      // derived from the login of a server-configured cluster.
+      const ownerEndpoint = '/clusters/test/dynamic-owner-session';
+      let ownerResponse = await fetch(ownerEndpoint, { method: 'POST' });
+      if (
+        ownerResponse.status === 409 &&
+        ownerResponse.headers.get('X-Headlamp-Dynamic-Owner-Retry') === 'required'
+      ) {
+        ownerResponse = await fetch(ownerEndpoint, { method: 'POST' });
+      }
+      if (!ownerResponse.ok) {
+        return { status: ownerResponse.status, body: await ownerResponse.text() };
+      }
+
       const headers = {
         'Content-Type': 'application/json',
         KUBECONFIG: kubeconfig,

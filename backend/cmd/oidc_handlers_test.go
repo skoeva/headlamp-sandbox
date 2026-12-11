@@ -82,6 +82,7 @@ import (
 
 	"github.com/coreos/go-oidc/v3/oidc"
 	"github.com/coreos/go-oidc/v3/oidc/oidctest"
+	"github.com/gorilla/mux"
 	"github.com/kubernetes-sigs/headlamp/backend/pkg/auth"
 	"github.com/kubernetes-sigs/headlamp/backend/pkg/cache"
 	"github.com/kubernetes-sigs/headlamp/backend/pkg/headlampconfig"
@@ -89,6 +90,7 @@ import (
 	"github.com/kubernetes-sigs/headlamp/backend/pkg/telemetry"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"k8s.io/client-go/tools/clientcmd"
 	"k8s.io/client-go/tools/clientcmd/api"
 )
 
@@ -232,6 +234,13 @@ func withAccessToken() oidcTestOption {
 	return func(c *HeadlampConfig) { c.OidcUseAccessToken = true }
 }
 
+func withValidatorOverrides(issuerURL, clientID string) oidcTestOption {
+	return func(c *HeadlampConfig) {
+		c.OidcValidatorIdpIssuerURL = issuerURL
+		c.OidcValidatorClientID = clientID
+	}
+}
+
 // withDevMode enables the DevMode redirect branch of the callback.
 func withDevMode() oidcTestOption {
 	return func(c *HeadlampConfig) { c.DevMode = true }
@@ -247,6 +256,14 @@ func withBaseURL(u string) oidcTestOption {
 // kubeconfig context whose IdP issuer points at the supplied mock server.
 // Returns the handler and the cluster name registered.
 func newOIDCTestHandler(t *testing.T, oidcSrv *oidcTestServer, opts ...oidcTestOption) (http.Handler, string) {
+	t.Helper()
+
+	c, clusterName := newOIDCTestConfig(t, oidcSrv, opts...)
+
+	return createHeadlampHandler(newTestHandlerCtx(t), c), clusterName
+}
+
+func newOIDCTestConfig(t *testing.T, oidcSrv *oidcTestServer, opts ...oidcTestOption) (*HeadlampConfig, string) {
 	t.Helper()
 
 	const clusterName = "oidc-char-test"
@@ -285,7 +302,7 @@ func newOIDCTestHandler(t *testing.T, oidcSrv *oidcTestServer, opts ...oidcTestO
 		opt(c)
 	}
 
-	return createHeadlampHandler(newTestHandlerCtx(t), c), clusterName
+	return c, clusterName
 }
 
 // driveOIDCStart calls /oidc?cluster=<cluster> against the supplied handler
@@ -348,6 +365,106 @@ func callOIDCCallback(t *testing.T, handler http.Handler, rawQuery string) *http
 	handler.ServeHTTP(rr, req)
 
 	return rr
+}
+
+//nolint:funlen // Drives the complete two-owner OIDC account-switch boundary.
+func TestOIDCCallbackExpiresOmittedDynamicOwnerSession(t *testing.T) {
+	config, cluster := newOIDCTestConfig(t, newSigningOIDCTestServer(t), withBaseURL("/headlamp"))
+	multiplexer := NewMultiplexer(config.KubeConfigStore, false)
+	config.Multiplexer = multiplexer
+	handler := createHeadlampHandler(newTestHandlerCtx(t), config)
+
+	client := &WSConnLock{}
+	key := multiplexer.createConnectionKey("shared", "/api/v1/pods", "routing", client, "")
+	cancellation := make(chan struct{})
+	_, cancel := context.WithCancel(t.Context())
+	connection := &Connection{
+		ClusterID: "shared",
+		OwnerID:   "connection-" + strings.Repeat("a", 64),
+		Client:    client,
+		Done:      make(chan struct{}),
+		dialCancel: func() {
+			cancel()
+			close(cancellation)
+		},
+	}
+	multiplexer.connections[key] = connection
+	multiplexer.registerHandshakeOwner(client, "auth-alice", time.Now().Add(time.Minute))
+
+	bobClient := &WSConnLock{}
+	bobKey := multiplexer.createConnectionKey("shared", "/api/v1/nodes", "routing", bobClient, "")
+	bob := &Connection{
+		ClusterID: "shared",
+		OwnerID:   "connection-" + strings.Repeat("b", 64),
+		Client:    bobClient,
+		Done:      make(chan struct{}),
+	}
+	multiplexer.connections[bobKey] = bob
+	multiplexer.registerHandshakeOwner(bobClient, "auth-bob", time.Now().Add(time.Minute))
+
+	startRequest, err := http.NewRequestWithContext(t.Context(), http.MethodGet,
+		"http://localhost:4466/headlamp/oidc?cluster="+url.QueryEscape(cluster), nil)
+	require.NoError(t, err)
+	startRequest.AddCookie(&http.Cookie{
+		Name: "headlamp-dynamic-owner",
+		Value: dynamicOwnerSessions.issueWithGeneration(
+			"auth-alice", "oidc-test-generation", time.Now().Add(time.Minute)),
+		Path:     "/headlamp",
+		HttpOnly: true,
+		Secure:   true,
+		SameSite: http.SameSiteStrictMode,
+	})
+	activateDynamicOwnerGeneration("oidc-test-generation", "", 3600)
+	startRequest.AddCookie(&http.Cookie{
+		Name:     "headlamp-dynamic-owner-generation",
+		Value:    "oidc-test-generation",
+		Path:     "/headlamp",
+		HttpOnly: true,
+		Secure:   true,
+		SameSite: http.SameSiteStrictMode,
+	})
+
+	startResponse := httptest.NewRecorder()
+	handler.ServeHTTP(startResponse, startRequest)
+	require.Equal(t, http.StatusFound, startResponse.Code, startResponse.Body.String())
+
+	startLocation, err := url.Parse(startResponse.Header().Get("Location"))
+	require.NoError(t, err)
+	state := extractState(t, startLocation)
+
+	// The callback is cross-site, so a SameSite=Strict owner cookie is absent
+	// from the request. A successful account switch must still delete it.
+	response := driveOIDCCallbackWithPrefix(t, handler, state, "/headlamp")
+	require.Equal(t, http.StatusSeeOther, response.Code, response.Body.String())
+
+	var expired bool
+
+	for _, cookie := range response.Result().Cookies() {
+		if cookie.Name == "headlamp-dynamic-owner" && cookie.MaxAge < 0 {
+			expired = true
+
+			assert.Equal(t, "/headlamp", cookie.Path)
+			assert.True(t, cookie.HttpOnly)
+			assert.False(t, cookie.Secure)
+			assert.Equal(t, http.SameSiteStrictMode, cookie.SameSite)
+		}
+	}
+
+	require.True(t, expired, "successful OIDC login must invalidate the previous owner identity")
+	require.False(t, dynamicOwnerGenerationActive("oidc-test-generation"),
+		"cookie-less callback must revoke the generation retained in OAuth state")
+
+	_, exists := multiplexer.connections[key]
+	assert.False(t, exists, "successful OIDC login must invalidate active stateless WebSockets")
+	assert.True(t, connection.IsClosed())
+	assert.Same(t, bob, multiplexer.connections[bobKey],
+		"another browser's owner must survive Alice's login")
+
+	select {
+	case <-cancellation:
+	default:
+		t.Fatal("active stateless dial was not cancelled")
+	}
 }
 
 // testAuthCode is the authorization code the callback tests exchange. The mock
@@ -728,6 +845,277 @@ func TestOIDCCallback_Success(t *testing.T) {
 		"non-DevMode, empty BaseURL redirects to /auth?cluster=<cluster>")
 }
 
+func TestOIDCRefreshAndMeWithBaseURL(t *testing.T) {
+	const baseURL = "/dev/internal/headlamp"
+
+	srv := newOIDCTestServer(t, nil)
+	tokenCache := cache.New[interface{}]()
+	config, cluster := newOIDCTestConfig(t, srv,
+		withBaseURL(baseURL),
+		withCache(tokenCache),
+		withAccessToken(),
+	)
+	config.SessionTTL = 3600
+
+	expiredToken, renewedToken := configureBaseURLRefreshTokens(t, srv, tokenCache)
+	handler := config.OIDCTokenRefreshMiddleware(
+		createHeadlampHandler(newTestHandlerCtx(t), config),
+	)
+	req := httptest.NewRequestWithContext(
+		t.Context(), http.MethodGet, baseURL+"/clusters/"+cluster+"/me", nil,
+	)
+	req.AddCookie(&http.Cookie{
+		Name:     "headlamp-auth-" + auth.SanitizeClusterName(cluster) + ".0",
+		Value:    expiredToken,
+		HttpOnly: true,
+		Secure:   true,
+		SameSite: http.SameSiteStrictMode,
+	})
+
+	rr := httptest.NewRecorder()
+	handler.ServeHTTP(rr, req)
+
+	require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+
+	var got struct {
+		Username string `json:"username"`
+	}
+	require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &got))
+	assert.Equal(t, "alice", got.Username)
+
+	var refreshedCookie *http.Cookie
+
+	for _, cookie := range rr.Result().Cookies() {
+		if cookie.Name == "headlamp-auth-"+auth.SanitizeClusterName(cluster)+".0" &&
+			cookie.Value == renewedToken {
+			refreshedCookie = cookie
+			break
+		}
+	}
+
+	require.NotNil(t, refreshedCookie, "renewed auth cookie was not set")
+	assert.Equal(t, baseURL+"/clusters/"+cluster, refreshedCookie.Path)
+}
+
+//nolint:funlen,wsl_v5 // Covers the complete user-scoped refresh and cookie replacement lifecycle.
+func TestOIDCRefreshMiddlewareUsesUserScopedKubeconfig(t *testing.T) {
+	const userID = "stateless-user"
+
+	srv := newOIDCTestServer(t, nil)
+	tokenCache := cache.New[interface{}]()
+	config, cluster := newOIDCTestConfig(t, srv, withCache(tokenCache), withAccessToken())
+	config.EnableDynamicClusters = true
+	config.SessionTTL = 3600
+	require.NoError(t, config.KubeConfigStore.RemoveContext(cluster))
+
+	expiredToken, renewedToken := configureBaseURLRefreshTokens(t, srv, tokenCache)
+	userConfig, err := clientcmd.Write(api.Config{
+		Clusters: map[string]*api.Cluster{
+			cluster: {Server: "https://user-scoped.example", InsecureSkipTLSVerify: true},
+		},
+		AuthInfos: map[string]*api.AuthInfo{
+			cluster: {
+				AuthProvider: &api.AuthProviderConfig{
+					Name: "oidc",
+					Config: map[string]string{
+						"client-id":      "test-client-id",
+						"client-secret":  "test-client-secret",
+						"idp-issuer-url": srv.URL(),
+						"scope":          "profile,email",
+					},
+				},
+			},
+		},
+		Contexts: map[string]*api.Context{
+			cluster: {Cluster: cluster, AuthInfo: cluster},
+		},
+		CurrentContext: cluster,
+	})
+	require.NoError(t, err)
+
+	var downstreamToken string
+	handler := config.OIDCTokenRefreshMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		downstreamToken = auth.BearerTokenValue(r.Header.Get("Authorization"))
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	req := httptest.NewRequestWithContext(
+		t.Context(), http.MethodGet, "/clusters/"+cluster+"/api/v1/pods", nil,
+	)
+	req.Header.Set("KUBECONFIG", base64.StdEncoding.EncodeToString(userConfig))
+	req.Header.Set("X-HEADLAMP-USER-ID", userID)
+	req.AddCookie(&http.Cookie{
+		Name:     "headlamp-auth-" + auth.SanitizeClusterName(cluster) + ".0",
+		Value:    expiredToken,
+		HttpOnly: true,
+		Secure:   true,
+		SameSite: http.SameSiteStrictMode,
+	})
+	response := httptest.NewRecorder()
+
+	handler.ServeHTTP(response, req)
+
+	require.Equal(t, http.StatusNoContent, response.Code)
+	require.Equal(t, renewedToken, downstreamToken)
+	require.Equal(t, "1", response.Header().Get("X-Headlamp-Auth-Changed"))
+	_, err = config.KubeConfigStore.GetContext(statelessContextKey(cluster, userID))
+	require.NoError(t, err)
+
+	cookieRequest := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", nil)
+	for _, cookie := range response.Result().Cookies() {
+		cookieRequest.AddCookie(cookie)
+	}
+	refreshedCookie, err := auth.GetTokenFromCookie(cookieRequest, cluster)
+	require.NoError(t, err)
+	require.Equal(t, renewedToken, refreshedCookie)
+}
+
+//nolint:funlen // Covers trusted renewal and the complete shared ownership path.
+func TestOIDCRefreshMiddlewareRenewsBeforeSharedOwnerValidation(t *testing.T) {
+	srv := newOIDCTestServer(t, nil)
+	tokenCache := cache.New[interface{}]()
+	config, cluster := newOIDCTestConfig(t, srv, withCache(tokenCache), withAccessToken())
+	config.UseInCluster = true
+	config.EnableDynamicClusters = true
+	expiredToken, renewedToken := configureBaseURLRefreshTokens(t, srv, tokenCache)
+
+	review := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.Equal(t,
+			"/apis/authentication.k8s.io/v1/selfsubjectreviews", r.URL.Path)
+		require.Equal(t, "Bearer "+renewedToken, r.Header.Get("Authorization"))
+		w.Header().Set("Content-Type", "application/json")
+		_, err := w.Write([]byte(`{
+			"apiVersion":"authentication.k8s.io/v1",
+			"kind":"SelfSubjectReview",
+			"status":{"userInfo":{"username":"alice","uid":"alice-id"}}
+		}`))
+		require.NoError(t, err)
+	}))
+	t.Cleanup(review.Close)
+
+	trusted, err := config.KubeConfigStore.GetContext(cluster)
+	require.NoError(t, err)
+
+	trusted.Cluster.Server = review.URL
+
+	userConfig, err := clientcmd.Write(api.Config{
+		Clusters: map[string]*api.Cluster{
+			cluster: {Server: "https://destination.example"},
+		},
+		AuthInfos: map[string]*api.AuthInfo{
+			cluster: {Token: "destination-token"},
+		},
+		Contexts: map[string]*api.Context{
+			cluster: {Cluster: cluster, AuthInfo: cluster},
+		},
+		CurrentContext: cluster,
+	})
+	require.NoError(t, err)
+
+	encoded := base64.StdEncoding.EncodeToString(userConfig)
+	downstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key, ownerErr := config.handleStatelessReq(r, encoded)
+		require.NoError(t, ownerErr)
+
+		owned, contextErr := config.KubeConfigStore.GetContext(key)
+		require.NoError(t, contextErr)
+		assert.True(t, strings.HasPrefix(owned.OwnerID, "auth-"))
+		w.WriteHeader(http.StatusNoContent)
+	})
+	handler := config.OIDCTokenRefreshMiddleware(downstream)
+	req := httptest.NewRequestWithContext(
+		t.Context(), http.MethodGet, "/clusters/"+cluster+"/api/v1/pods", nil)
+	req = mux.SetURLVars(req, map[string]string{"clusterName": cluster})
+	req.Header.Set("KUBECONFIG", encoded)
+	req.AddCookie(&http.Cookie{
+		Name:     "headlamp-auth-" + auth.SanitizeClusterName(cluster) + ".0",
+		Value:    expiredToken,
+		HttpOnly: true,
+		Secure:   true,
+		SameSite: http.SameSiteStrictMode,
+	})
+
+	response := httptest.NewRecorder()
+
+	handler.ServeHTTP(response, req)
+
+	require.Equal(t, http.StatusNoContent, response.Code)
+	require.Equal(t, "1", response.Header().Get("X-Headlamp-Auth-Changed"))
+}
+
+func TestOIDCRefreshMiddlewarePreservesWebSocketIdentityHeaders(t *testing.T) {
+	const userID = "websocket-user"
+
+	srv := newOIDCTestServer(t, nil)
+	config, cluster := newOIDCTestConfig(t, srv, withAccessToken())
+	kContext, err := config.KubeConfigStore.GetContext(cluster)
+	require.NoError(t, err)
+	require.NoError(t, config.KubeConfigStore.AddContextWithKeyAndTTL(
+		kContext.Copy(), statelessContextKey(cluster, userID), time.Minute,
+	))
+
+	token, _ := configureBaseURLRefreshTokens(t, srv, config.Cache)
+	identityProtocol := "base64url.headlamp.authorization.k8s.io." +
+		base64.RawURLEncoding.EncodeToString([]byte(userID))
+	request := httptest.NewRequestWithContext(
+		t.Context(), http.MethodGet, "/clusters/"+cluster+"/api/v1/pods?watch=true", nil,
+	)
+	request = mux.SetURLVars(request, map[string]string{"clusterName": cluster})
+	request.Header.Set("Upgrade", "websocket")
+	request.Header.Set("Sec-WebSocket-Protocol",
+		"headlamp.multiplexer.v2.k8s.io, "+identityProtocol)
+	request.AddCookie(&http.Cookie{
+		Name:     "headlamp-auth-" + auth.SanitizeClusterName(cluster) + ".0",
+		Value:    token,
+		HttpOnly: true,
+		Secure:   true,
+		SameSite: http.SameSiteStrictMode,
+	})
+
+	handler := config.OIDCTokenRefreshMiddleware(http.HandlerFunc(
+		func(w http.ResponseWriter, r *http.Request) {
+			require.Contains(t, r.Header.Get("Sec-WebSocket-Protocol"), identityProtocol)
+			w.WriteHeader(http.StatusNoContent)
+		},
+	))
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	require.Equal(t, http.StatusNoContent, response.Code)
+}
+
+func configureBaseURLRefreshTokens(
+	t *testing.T, srv *oidcTestServer, tokenCache cache.Cache[interface{}],
+) (string, string) {
+	t.Helper()
+
+	expiredToken := srv.signToken(t, map[string]any{
+		"exp": float64(time.Now().Add(-time.Hour).Unix()),
+	})
+	renewedToken := srv.signToken(t, map[string]any{
+		"preferred_username": "alice",
+		"email":              "alice@example.com",
+		"groups":             []string{"dev"},
+	})
+	srv.setTokenHandler(func(w http.ResponseWriter, r *http.Request) {
+		require.NoError(t, r.ParseForm())
+		require.Equal(t, "refresh_token", r.PostForm.Get("grant_type"))
+		require.Equal(t, "refresh-user-token", r.PostForm.Get("refresh_token"))
+		w.Header().Set("Content-Type", "application/json")
+		require.NoError(t, json.NewEncoder(w).Encode(map[string]any{
+			"access_token":  renewedToken,
+			"token_type":    "Bearer",
+			"refresh_token": "new-refresh-token",
+			"expires_in":    3600,
+		}))
+	})
+
+	require.NoError(t, tokenCache.Set(context.Background(), "oidc-token-"+expiredToken, "refresh-user-token"))
+	require.NoError(t, auth.CacheOIDCRefreshOwner(
+		context.Background(), tokenCache, expiredToken, "test-client-id", srv.URL(),
+	))
+
+	return expiredToken, renewedToken
+}
+
 // TestOIDCCallback_CachesRefreshToken characterizes where the callback stores
 // the refresh token: keyed by the raw user token, so a later refresh can find
 // it (see OIDCTokenRefreshMiddleware).
@@ -752,6 +1140,10 @@ func TestOIDCCallback_CachesRefreshToken(t *testing.T) {
 	got, err := c.Get(context.Background(), "oidc-token-"+idToken)
 	require.NoError(t, err, "refresh token should be cached under oidc-token-<raw token>")
 	assert.Equal(t, "refresh-xyz", got)
+
+	owner, err := c.Get(context.Background(), "oidc-token-owner-"+idToken)
+	require.NoError(t, err, "refresh token owner should be bound during callback")
+	assert.Equal(t, "test-client-id\x00"+srv.URL(), owner)
 }
 
 // TestOIDCCallback_TokenMissingFromResponse characterizes a token endpoint
@@ -807,8 +1199,8 @@ func TestOIDCCallback_VerificationFailure(t *testing.T) {
 // TestOIDCCallback_UsesAccessTokenWhenConfigured characterizes OidcUseAccessToken.
 //
 // The callback applies ID-token verification to the selected value, so this
-// fixture uses a second signed JWT. Opaque access-token support is tracked
-// by #6998.
+// fixture uses a second signed JWT. Opaque access tokens are covered by
+// TestOIDCCallback_VerifiesIDTokenForOpaqueAccessToken (#6998/#7598).
 func TestOIDCCallback_UsesAccessTokenWhenConfigured(t *testing.T) {
 	srv := newOIDCTestServer(t, nil)
 	handler, cluster := newOIDCTestHandler(t, srv, withAccessToken())
@@ -1222,4 +1614,164 @@ func TestOIDCCallback_RedirectTarget(t *testing.T) {
 			assert.Equal(t, tc.want, rr.Header().Get("Location"))
 		})
 	}
+}
+
+// TestOIDCCallback_VerifiesIDTokenForOpaqueAccessToken covers #6998/#7598:
+// an opaque access token cannot be verified, so the id_token is the login
+// proof while the access token remains the credential for the cluster.
+func TestOIDCCallback_VerifiesIDTokenForOpaqueAccessToken(t *testing.T) {
+	for _, tt := range []struct {
+		name        string
+		accessToken string
+	}{
+		{"opaque", "opaque-access"},
+		{"opaque with dots", "access.token.with.dots"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := newOIDCTestServer(t, nil)
+			handler, cluster := newOIDCTestHandler(t, srv, withAccessToken())
+
+			idToken := srv.signToken(t, nil)
+
+			srv.setTokenHandler(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+
+				_, _ = io.WriteString(w, `{"access_token":"`+tt.accessToken+`","token_type":"Bearer",`+
+					`"refresh_token":"refresh-abc","id_token":"`+idToken+`"}`)
+			})
+
+			state := extractState(t, driveOIDCStart(t, handler, cluster))
+			rr := driveOIDCCallback(t, handler, state)
+
+			require.Equal(t, http.StatusSeeOther, rr.Code, "body=%q", rr.Body.String())
+			assert.Equal(t, tt.accessToken, authCookieValue(t, rr, cluster),
+				"the access token should remain the cluster credential")
+		})
+	}
+}
+
+func TestOIDCCallback_RejectsOpaqueAccessTokenWithoutIDToken(t *testing.T) {
+	srv := newOIDCTestServer(t, nil)
+	handler, cluster := newOIDCTestHandler(t, srv, withAccessToken())
+
+	srv.setTokenHandler(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+
+		_, _ = io.WriteString(w, `{"access_token":"opaque-access","token_type":"Bearer"}`)
+	})
+
+	state := extractState(t, driveOIDCStart(t, handler, cluster))
+	rr := driveOIDCCallback(t, handler, state)
+
+	assert.Equal(t, http.StatusInternalServerError, rr.Code)
+	assert.Contains(t, rr.Body.String(), "No id_token field in oauth2 token")
+	assertNoOIDCAuthCookie(t, rr)
+}
+
+func TestOIDCCallback_RejectsUnverifiableIDToken(t *testing.T) {
+	srv := newOIDCTestServer(t, nil)
+	handler, cluster := newOIDCTestHandler(t, srv, withAccessToken())
+
+	otherKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+
+	claims := fmt.Sprintf(
+		`{"iss":%q,"aud":"test-client-id","sub":"test-subject","exp":%s,"iat":%s}`,
+		srv.URL(),
+		strconv.FormatInt(time.Now().Add(time.Hour).Unix(), 10),
+		strconv.FormatInt(time.Now().Unix(), 10),
+	)
+	badSignature := oidctest.SignIDToken(otherKey, testKeyID, oidc.RS256, claims)
+	expired := srv.signToken(t, map[string]any{"exp": time.Now().Add(-time.Hour).Unix()})
+
+	for _, tt := range []struct {
+		name    string
+		idToken string
+	}{
+		{"bad signature", badSignature},
+		{"expired", expired},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			srv.setTokenHandler(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+
+				_, _ = io.WriteString(w, `{"access_token":"opaque-access","token_type":"Bearer",`+
+					`"refresh_token":"refresh-abc","id_token":"`+tt.idToken+`"}`)
+			})
+
+			state := extractState(t, driveOIDCStart(t, handler, cluster))
+			rr := driveOIDCCallback(t, handler, state)
+
+			require.Equal(t, http.StatusInternalServerError, rr.Code)
+			assert.Contains(t, rr.Body.String(), "Failed to verify ID Token")
+			assertNoOIDCAuthCookie(t, rr)
+		})
+	}
+}
+
+func TestOIDCCallback_DoesNotFallBackWhenAccessTokenVerificationFails(t *testing.T) {
+	srv := newOIDCTestServer(t, nil)
+	handler, cluster := newOIDCTestHandler(t, srv, withAccessToken())
+
+	idToken := srv.signToken(t, map[string]any{"sub": "id-token-subject"})
+
+	otherKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+
+	claims := fmt.Sprintf(
+		`{"iss":%q,"aud":"test-client-id","sub":"access-token-subject","exp":%s,"iat":%s}`,
+		srv.URL(),
+		strconv.FormatInt(time.Now().Add(time.Hour).Unix(), 10),
+		strconv.FormatInt(time.Now().Unix(), 10),
+	)
+	badAccessToken := oidctest.SignIDToken(otherKey, testKeyID, oidc.RS256, claims)
+
+	srv.setTokenHandler(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+
+		_, _ = io.WriteString(w, `{"access_token":"`+badAccessToken+`","token_type":"Bearer",`+
+			`"refresh_token":"refresh-abc","id_token":"`+idToken+`"}`)
+	})
+
+	state := extractState(t, driveOIDCStart(t, handler, cluster))
+	rr := driveOIDCCallback(t, handler, state)
+
+	require.Equal(t, http.StatusInternalServerError, rr.Code)
+	assert.Contains(t, rr.Body.String(), "Failed to verify ID Token")
+	assertNoOIDCAuthCookie(t, rr)
+}
+
+// TestOIDCCallback_VerifiesAccessTokenWithValidatorOverrides keeps the
+// documented Azure Entra ID / AKS configuration working: with validator
+// overrides the JWT access token is verified and forwarded to the cluster.
+func TestOIDCCallback_VerifiesAccessTokenWithValidatorOverrides(t *testing.T) {
+	const (
+		validatorIssuer   = "https://sts.windows.net/test-tenant/"
+		validatorClientID = "test-resource-client-id"
+	)
+
+	srv := newOIDCTestServer(t, nil)
+	discovery := newOIDCIssuerOverrideServer(t, srv, validatorIssuer)
+	handler, cluster := newOIDCTestHandler(t, discovery,
+		withAccessToken(), withValidatorOverrides(validatorIssuer, validatorClientID))
+
+	accessToken := srv.signToken(t, map[string]any{
+		"iss": validatorIssuer,
+		"aud": validatorClientID,
+	})
+	idToken := srv.signToken(t, nil)
+
+	srv.setTokenHandler(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+
+		_, _ = io.WriteString(w, `{"access_token":"`+accessToken+`","token_type":"Bearer",`+
+			`"refresh_token":"refresh-abc","id_token":"`+idToken+`"}`)
+	})
+
+	state := extractState(t, driveOIDCStart(t, handler, cluster))
+	rr := driveOIDCCallback(t, handler, state)
+
+	require.Equal(t, http.StatusSeeOther, rr.Code, "body=%q", rr.Body.String())
+	assert.Equal(t, accessToken, authCookieValue(t, rr, cluster),
+		"the validated access token should remain the cluster credential")
 }
