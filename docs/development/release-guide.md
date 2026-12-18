@@ -83,7 +83,7 @@ assets can't be uploaded to the release without it (see step 8).
 
 ### 7. Download and test Artifacts
 
-Download the artifacts, test them and, if everything goes well, upload them to the new release's assets area.
+Download and test the artifacts from step 6. Once verified, proceed to step 8 to upload, checksum, and sign them through the release assets workflow (do not upload them manually in the GitHub UI).
 
 ### 8. Push Assets
 
@@ -188,3 +188,59 @@ Other distribution channels like flathub, homebrew, minikube, will be done by au
 ### 11. Announce on social media
 
 Ask someone in the social team (Joaquim or Chris) to toot/tweet/post about it from the social media accounts.
+
+## Releasing `@kinvolk/headlamp-plugin`
+
+When releasing a new version (`X.Y.Z`) of `@kinvolk/headlamp-plugin` from `plugins/headlamp-plugin`:
+
+1. Bump `plugins/headlamp-plugin/package.json` and `plugins/headlamp-plugin/package-lock.json`, regenerate `plugins/headlamp-plugin/template/package-lock.json` with `npm run copy-package-lock`, and merge the release commit to `main`.
+
+2. Start the signed release locally with the launcher script (using a GPG or SSH signing key added to your GitHub account):
+
+   ```shell
+   node .github/scripts/start-package-release.js headlamp-plugin [remote]
+   ```
+
+   `remote` defaults to `origin` (pass `upstream` if your `origin` is a fork). The launcher fetches `main`, creates and pushes the signed `headlamp-plugin-X.Y.Z` annotated tag, confirms GitHub marks it **Verified**, pre-creates the draft GitHub Release, and dispatches **Prepare signed package release** (`.github/workflows/prepare-package-release.yml`) on `main` pinned with `expected_source`.
+
+   To run those steps manually instead, create and push the **signed** annotated Git tag pointing to the merged `main` commit and dispatch **Prepare signed package release** from `main` with `package: headlamp-plugin`:
+
+   ```shell
+   git fetch origin main
+   git tag -s headlamp-plugin-X.Y.Z origin/main -m "headlamp-plugin X.Y.Z"
+   git tag -v headlamp-plugin-X.Y.Z
+   git push origin refs/tags/headlamp-plugin-X.Y.Z
+   ```
+
+   The workflow checks out the exact `main` commit, tests and packs `kinvolk-headlamp-plugin-X.Y.Z.tgz`, attests it with SLSA build provenance (`.tgz.intoto.jsonl`), verifies the signed Git tag, signs the tarball keyless with Cosign (`.tgz.sigstore.json`), attaches all three assets to a **draft** GitHub Release, and verifies the uploaded copies. Do not manually upload locally packed unsigned `.tgz` files to GitHub Releases.
+
+3. Publish to npm using the **Publish plugin SDK** workflow (`.github/workflows/publish-headlamp-plugin.yml`, once npm trusted publishing is configured as described in [`plugins/headlamp-plugin/README.md`](https://github.com/kubernetes-sigs/headlamp/blob/main/plugins/headlamp-plugin/README.md#preparing-trusted-sdk-publication)).
+
+4. Review the release notes on the staged GitHub Release draft, publish it, and verify the published attachments using [Verifying Releases](../installation/verify-releases.md#plugin-sdk-and-pluginctl).
+
+## Releasing `@headlamp-k8s/pluginctl`
+
+When releasing a new version (`X.Y.Z`) of `@headlamp-k8s/pluginctl` from `plugins/pluginctl`:
+
+1. Bump `plugins/pluginctl/package.json` and `plugins/pluginctl/package-lock.json`, run the `pluginctl` test suite, and merge the release commit to `main`.
+
+2. Start the signed release locally with the launcher script (using a GPG or SSH signing key added to your GitHub account):
+
+   ```shell
+   node .github/scripts/start-package-release.js pluginctl [remote]
+   ```
+
+   `remote` defaults to `origin` (pass `upstream` if your `origin` is a fork). The launcher fetches `main`, creates and pushes the signed `pluginctl-X.Y.Z` annotated tag, confirms GitHub marks it **Verified**, pre-creates the draft GitHub Release, and dispatches **Prepare signed package release** (`.github/workflows/prepare-package-release.yml`) on `main` pinned with `expected_source`.
+
+   To run those steps manually instead, create and push the **signed** annotated Git tag pointing to the merged `main` commit and dispatch **Prepare signed package release** from `main` with `package: pluginctl`:
+
+   ```shell
+   git fetch origin main
+   git tag -s pluginctl-X.Y.Z origin/main -m "pluginctl X.Y.Z"
+   git tag -v pluginctl-X.Y.Z
+   git push origin refs/tags/pluginctl-X.Y.Z
+   ```
+
+   The workflow checks out the exact `main` commit, runs `pluginctl` tests, packs `headlamp-k8s-pluginctl-X.Y.Z.tgz`, generates SLSA build provenance (`.tgz.intoto.jsonl`), verifies the signed Git tag, signs the tarball keyless with Cosign (`.tgz.sigstore.json`), stages all three attachments on a **draft** GitHub Release, and verifies the uploaded copies. Do not manually upload locally packed unsigned `.tgz` files to GitHub Releases.
+
+3. Publish `@headlamp-k8s/pluginctl` to npm, review and publish the staged GitHub Release draft, and verify the published attachments using [Verifying Releases](../installation/verify-releases.md#plugin-sdk-and-pluginctl).

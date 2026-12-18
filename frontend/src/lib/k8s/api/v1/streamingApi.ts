@@ -17,11 +17,19 @@
 import { isDebugVerbose } from '../../../../helpers/debugVerbose';
 import { getAppUrl } from '../../../../helpers/getAppUrl';
 import { getHeadlampWebSocketProtocol } from '../../../../helpers/getHeadlampAPIHeaders';
-import { findKubeconfigByClusterName } from '../../../../stateless/findKubeconfigByClusterName';
 import { getUserIdFromLocalStorage } from '../../../../stateless/getUserIdFromLocalStorage';
 import { getCluster } from '../../../cluster';
+import { resolveClusterRequestKubeconfig } from '../../../preparedClusterConnection';
+import {
+  HEADLAMP_SERVER_CONTEXT_WS_PROTOCOL,
+  usesDiscoveryServerContext,
+} from '../../discoveryOrigin';
 import type { KubeObjectInterface } from '../../KubeObject';
 import type { ApiError } from '../v2/ApiError';
+import {
+  BACKEND_CONNECTION_PROTOCOL,
+  ensureClusterConnectionCapability,
+} from '../v2/connectionCapability';
 import { clusterRequest } from './clusterRequests';
 import { CLUSTERS_PREFIX } from './constants';
 import { asQuery, combinePath } from './formatUrl';
@@ -88,11 +96,20 @@ export function streamResult<T extends KubeObjectInterface>(
 
       cb(item);
 
+      // The callback may have cancelled the stream, e.g. to read the object only once.
+      if (isCancelled) return;
+
       const watchUrl =
         url +
-        asQuery({ ...queryParams, ...{ watch: '1', fieldSelector: `metadata.name=${name}` } });
+        asQuery({
+          ...queryParams,
+          ...{ watch: '1', fieldSelector: `metadata.name=${name}` },
+        });
 
-      socket = stream(watchUrl, (x: any) => cb(x.object), { isJson: true, cluster: clusterName });
+      socket = stream(watchUrl, (x: any) => cb(x.object), {
+        isJson: true,
+        cluster: clusterName,
+      });
     } catch (err) {
       console.error('Error in api request', { err, url });
       // @todo: sometimes errCb is {}, the typing for apiProxy needs improving.
@@ -185,9 +202,15 @@ export function streamResultsForCluster(
 
       add(items, kind);
 
+      // The callback may have cancelled the stream, e.g. to read the list only once.
+      if (isCancelled) return;
+
       const watchUrl =
         url +
-        asQuery({ ...queryParams, ...{ watch: '1', resourceVersion: metadata.resourceVersion } });
+        asQuery({
+          ...queryParams,
+          ...{ watch: '1', resourceVersion: metadata.resourceVersion },
+        });
       socket = stream(watchUrl, update, { isJson: true, cluster: clusterName });
     } catch (err) {
       console.error('Error in api request', { err, url });
@@ -225,13 +248,16 @@ export function streamResultsForCluster(
         const existing = results[object.metadata.uid];
 
         if (existing) {
-          if (!existing.metadata.resourceVersion || !object.metadata.resourceVersion) {
-            console.error('Missing resourceVersion in object', object);
-            break;
-          }
-          const currentVersion = parseInt(existing.metadata.resourceVersion, 10);
-          const newVersion = parseInt(object.metadata.resourceVersion, 10);
-          if (currentVersion < newVersion) {
+          // resourceVersion is an opaque string, so only skip the update when
+          // both versions are present and equal. Parsing it to a number is
+          // wrong: clients must not assume it is numeric or ordered, and large
+          // values exceed JS safe-integer precision, so two distinct versions
+          // can collapse to the same number and silently drop a genuinely newer
+          // event. When either version is missing we apply the update rather
+          // than drop it.
+          const existingRV = existing.metadata.resourceVersion;
+          const newRV = object.metadata.resourceVersion;
+          if (!existingRV || !newRV || existingRV !== newRV) {
             Object.assign(existing, object);
           }
         } else {
@@ -337,14 +363,20 @@ export function stream<T>(url: string, cb: StreamResultsCb<T>, args: StreamArgs)
   }
 
   function cancel() {
-    if (connection) connection.close();
     isCancelled = true;
+    if (connection) connection.close();
   }
 
   async function connect() {
+    if (isCancelled) return;
     if (connectCb) connectCb();
     try {
-      connection = await connectStream(url, cb, onFail, isJson, additionalProtocols, cluster);
+      const connected = await connectStream(url, cb, onFail, isJson, additionalProtocols, cluster);
+      if (isCancelled) {
+        connected.close();
+        return;
+      }
+      connection = connected;
     } catch (error) {
       console.error('Error connecting stream:', error);
       onFail();
@@ -364,6 +396,7 @@ export function stream<T>(url: string, cb: StreamResultsCb<T>, args: StreamArgs)
   }
 
   function onFail() {
+    if (isCancelled) return;
     if (!!failCb) {
       failCb();
     }
@@ -450,20 +483,28 @@ export async function connectStreamWithParams<T>(
   let fullPath = path;
   let url = '';
   if (cluster) {
-    fullPath = combinePath(`/${CLUSTERS_PREFIX}/${cluster}`, path);
-    try {
-      const kubeconfig = await findKubeconfigByClusterName(cluster);
-
-      if (kubeconfig !== null) {
-        protocols.push(`base64url.headlamp.authorization.k8s.io.${userID}`);
+    fullPath = combinePath(`/${CLUSTERS_PREFIX}/${encodeURIComponent(cluster)}`, path);
+    if (usesDiscoveryServerContext(cluster)) {
+      protocols.push(HEADLAMP_SERVER_CONTEXT_WS_PROTOCOL);
+    } else {
+      const kubeconfig = await resolveClusterRequestKubeconfig(cluster);
+      if (usesDiscoveryServerContext(cluster)) {
+        protocols.push(HEADLAMP_SERVER_CONTEXT_WS_PROTOCOL);
+      } else if (kubeconfig !== null) {
+        const capability = await ensureClusterConnectionCapability(cluster, kubeconfig);
+        if (usesDiscoveryServerContext(cluster)) {
+          protocols.push(HEADLAMP_SERVER_CONTEXT_WS_PROTOCOL);
+        } else {
+          if (capability) {
+            protocols.push(`base64url.headlamp.connection.authorization.k8s.io.${capability}`);
+          }
+          protocols.push(`base64url.headlamp.authorization.k8s.io.${userID}`);
+        }
+      } else {
+        protocols.push(BACKEND_CONNECTION_PROTOCOL);
       }
-
-      url = combinePath(getBaseWsUrl(), fullPath);
-    } catch (error) {
-      console.error('Error while finding kubeconfig:', error);
-      // If we can't find the kubeconfig, we'll just use the base URL.
-      url = combinePath(getBaseWsUrl(), fullPath);
     }
+    url = combinePath(getBaseWsUrl(), fullPath);
   }
 
   let socket: WebSocket | null = null;

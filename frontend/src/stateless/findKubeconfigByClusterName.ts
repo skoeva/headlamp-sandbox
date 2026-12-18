@@ -14,16 +14,12 @@
  * limitations under the License.
  */
 
-import * as jsyaml from 'js-yaml';
-import { decodeBase64 } from '../helpers/base64';
-import { KubeconfigObject } from '../lib/k8s/kubeconfig';
 import {
-  CursorSuccessEvent,
-  DatabaseEvent,
   findMatchingContexts,
-  handleDataBaseError,
-  handleDatabaseUpgrade,
-} from '.';
+  kubeconfigContextNames,
+  parseStoredKubeconfig,
+} from './findMatchingContexts';
+import { visitKubeconfigRows } from './visitKubeconfigRows';
 
 /**
  * Finds a kubeconfig by cluster name.
@@ -38,58 +34,108 @@ export function findKubeconfigByClusterName(
   /** The name of the cluster to find */
   clusterName: string,
   /** The ID for a cluster, composed of the kubeconfig path and cluster name */
-  clusterID?: string
+  clusterID?: string,
+  /** Whether raw kubeconfig context names may be used for mutation-only refreshes. */
+  includeRawAliases = false
 ): Promise<string | null> {
-  return new Promise<string | null>(async (resolve, reject) => {
-    try {
-      const request = indexedDB.open('kubeconfigs', 1) as any;
+  return visitKubeconfigRows<string | null>(
+    'readonly',
+    cursor => {
+      if (!cursor) {
+        return { value: null };
+      }
+      const kubeconfig = cursor.value.kubeconfig;
+      const parsed = parseStoredKubeconfig(kubeconfig);
+      if (!parsed) return;
+      const { matchingKubeconfig, matchingContext } = findMatchingContexts(
+        clusterName,
+        parsed,
+        clusterID,
+        includeRawAliases
+      );
+      if (matchingKubeconfig || matchingContext) {
+        return { value: kubeconfig };
+      }
+    },
+    'prev'
+  );
+}
 
-      // The onupgradeneeded event is fired when the database is created for the first time.
-      request.onupgradeneeded = handleDatabaseUpgrade;
-
-      // The onsuccess event is fired when the database is opened.
-      // This event is where you specify the actions to take when the database is opened.
-      request.onsuccess = function handleDatabaseSuccess(event: DatabaseEvent) {
-        const db = event.target.result;
-        const transaction = db.transaction(['kubeconfigStore'], 'readonly');
-        const store = transaction.objectStore('kubeconfigStore');
-
-        // The onsuccess event is fired when the request has succeeded.
-        // This is where you handle the results of the request.
-        // The result is the cursor. It is used to iterate through the object store.
-        // The cursor is null when there are no more objects to iterate through.
-        // The cursor is used to find the kubeconfig by cluster name.
-        store.openCursor().onsuccess = function storeSuccess(event: Event) {
-          const successEvent = event as CursorSuccessEvent;
-          const cursor = successEvent.target.result;
-          if (cursor) {
-            const kubeconfigObject = cursor.value;
-            const kubeconfig = kubeconfigObject.kubeconfig;
-
-            const parsedKubeconfig = jsyaml.load(decodeBase64(kubeconfig)) as KubeconfigObject;
-            // Check for "headlamp_info" in extensions
-            const { matchingKubeconfig, matchingContext } = findMatchingContexts(
-              clusterName,
-              parsedKubeconfig,
-              clusterID
-            );
-
-            if (matchingKubeconfig || matchingContext) {
-              resolve(kubeconfig);
-            } else {
-              cursor.continue();
-            }
-          } else {
-            resolve(null); // No matching kubeconfig found
-          }
+/** Finds a stored identity for an incoming raw/effective pair without mistaking a display alias. */
+export function findKubeconfigByContextIdentity(clusterName: string, kubeconfig: string) {
+  const incoming = parseStoredKubeconfig(kubeconfig);
+  const raw = incoming?.contexts.find(context => context.name === clusterName);
+  const effective = incoming?.contexts.filter(
+    context => kubeconfigContextNames(context).effective === clusterName
+  );
+  if (!raw && effective && effective.length > 1) {
+    throw new Error(`Ambiguous kubeconfig context for cluster ${clusterName}`);
+  }
+  const context = raw ?? effective?.[0];
+  if (!context)
+    return findKubeconfigByClusterName(clusterName).then(value => ({
+      kubeconfig: value,
+      identity: undefined,
+    }));
+  const identity = { raw: context.name, effective: kubeconfigContextNames(context).effective };
+  const matches = {
+    exact: [] as string[],
+    effective: [] as { kubeconfig: string; raw: string }[],
+    raw: [] as { kubeconfig: string; raw: string }[],
+  };
+  return visitKubeconfigRows<{ kubeconfig: string | null; identity?: typeof identity }>(
+    'readonly',
+    cursor => {
+      if (!cursor) {
+        const exact = matches.exact[0];
+        if (exact) return { value: { kubeconfig: exact, identity } };
+        if (matches.effective.length > 0 && matches.raw.length > 0) {
+          throw new Error(`Ambiguous kubeconfig context for cluster ${clusterName}`);
+        }
+        if (
+          matches.effective.length > 1 &&
+          new Set(matches.effective.map(match => match.raw)).size > 1
+        ) {
+          throw new Error(`Ambiguous kubeconfig context for cluster ${clusterName}`);
+        }
+        if (matches.raw.length > 0 && identity.raw !== identity.effective) {
+          throw new Error(`Ambiguous kubeconfig context for cluster ${clusterName}`);
+        }
+        const effective = matches.effective[0];
+        return {
+          value: {
+            kubeconfig: effective?.kubeconfig ?? null,
+            identity: effective ? { raw: effective.raw, effective: identity.effective } : identity,
+          },
         };
-      };
-
-      // The onerror event is fired when the database is opened.
-      // This is where you handle errors.
-      request.onerror = handleDataBaseError;
-    } catch (error) {
-      reject(error);
-    }
-  });
+      }
+      const parsed = parseStoredKubeconfig(cursor.value.kubeconfig);
+      if (parsed) {
+        for (const candidate of parsed.contexts) {
+          const candidateIdentity = {
+            raw: candidate.name,
+            effective: kubeconfigContextNames(candidate).effective,
+          };
+          if (
+            candidateIdentity.raw === identity.raw &&
+            candidateIdentity.effective === identity.effective
+          ) {
+            matches.exact.push(cursor.value.kubeconfig);
+          } else if (candidateIdentity.effective === identity.effective) {
+            matches.effective.push({
+              kubeconfig: cursor.value.kubeconfig,
+              raw: candidateIdentity.raw,
+            });
+          } else if (
+            candidateIdentity.raw !== identity.raw &&
+            (candidateIdentity.effective === clusterName ||
+              candidateIdentity.effective === identity.raw)
+          ) {
+            matches.raw.push({ kubeconfig: cursor.value.kubeconfig, raw: candidateIdentity.raw });
+          }
+        }
+      }
+    },
+    'prev'
+  );
 }

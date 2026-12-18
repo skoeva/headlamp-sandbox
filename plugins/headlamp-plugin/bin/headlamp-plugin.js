@@ -30,6 +30,7 @@ const validate = require('validate-npm-package-name');
 const yargs = require('yargs/yargs');
 const headlampPluginPkg = require('../package.json');
 const { getNativeTypeScriptCommand, getUpgradeOverrides } = require('./typescript');
+const { readTestConfiguration } = require('./test-config');
 const { PluginManager, MultiPluginManager } = require('@headlamp-k8s/pluginctl');
 const { table } = require('table');
 const tar = require('tar');
@@ -668,7 +669,7 @@ async function start() {
  * @param scriptName {string} - name of the script to run.
  * @param cmdLine {string} - command line to run.
  * @param env {object} - environment variables to run the command with.
- * @param {(projectDirectory: string) => { file: string, args: string[] } | undefined} [resolveCommand]
+ * @param {(projectDirectory: string) => { file: string, args: string[], env?: Record<string, string> } | undefined} [resolveCommand]
  * @returns {0 | 1} - Exit code, where 0 is success, 1 is failure.
  */
 function runScriptOnPackages(packageFolder, scriptName, cmdLine, env, resolveCommand) {
@@ -690,7 +691,7 @@ function runScriptOnPackages(packageFolder, scriptName, cmdLine, env, resolveCom
       return runOnPackageReturn.notThere;
     }
 
-    process.chdir(folder);
+    process.chdir(fs.realpathSync.native(folder));
 
     if (!fs.existsSync('node_modules')) {
       console.log(`No node_modules in "${folder}" found. Running npm install...`);
@@ -760,7 +761,7 @@ function runScriptOnPackages(packageFolder, scriptName, cmdLine, env, resolveCom
       child_process.execFileSync(...execution, {
         stdio: 'inherit',
         encoding: 'utf8',
-        env: { ...process.env, ...(env || {}) },
+        env: { ...process.env, ...(env || {}), ...(command?.env || {}) },
       });
     } catch (e) {
       console.error(`Problem running ${scriptName} inside of "${folder}"\r\n`, e.message);
@@ -947,33 +948,37 @@ async function build(packageFolder) {
 
     process.chdir(folder);
 
-    // Read package.json to get plugin name
-    const packageJson = JSON.parse(fs.readFileSync('package.json', 'utf8'));
-    const pluginName = packageJson.name || path.basename(folder);
-
-    console.log(`Building "${folder}" for production with plugin name: ${pluginName}...`);
-
-    const config = await viteConfigPromise;
-    const vite = await vitePromise;
-
-    // Clone the config and add plugin name injection
-    const buildConfig = { ...config.default };
-
-    // Add plugin name injection to the plugins array
-    if (!buildConfig.plugins) {
-      buildConfig.plugins = [];
-    }
-
-    if (typeof process.env.NODE_ENV === 'undefined') {
-      process.env.NODE_ENV = 'production';
-    }
-    injectEnvVars(buildConfig);
-
-    // Import the plugin name injection plugin
-    const { pluginNameInjection } = await import('../config/vite-plugin-name-injection.mjs');
-    buildConfig.plugins.push(pluginNameInjection({ pluginName }));
-
     try {
+      // Read package.json to get plugin name
+      const packageJson = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+      const pluginName = packageJson.name || path.basename(folder);
+
+      console.log(`Building "${folder}" for production with plugin name: ${pluginName}...`);
+
+      const config = await viteConfigPromise;
+      const vite = await vitePromise;
+
+      // Clone the config and add plugin name injection
+      const buildConfig = {
+        ...config.default,
+        root: process.cwd(),
+        define: { ...config.default.define },
+        plugins: [...(config.default.plugins || [])],
+        build: {
+          ...config.default.build,
+          lib: { ...config.default.build.lib, entry: path.resolve('src/index.tsx') },
+        },
+      };
+
+      if (typeof process.env.NODE_ENV === 'undefined') {
+        process.env.NODE_ENV = 'production';
+      }
+      injectEnvVars(buildConfig);
+
+      // Import the plugin name injection plugin
+      const { pluginNameInjection } = await import('../config/vite-plugin-name-injection.mjs');
+      buildConfig.plugins.push(pluginNameInjection({ pluginName }));
+
       await vite.build(buildConfig);
 
       // Copy extra dist files after successful build
@@ -984,17 +989,18 @@ async function build(packageFolder) {
       await brotliCompressDist(distDir);
 
       console.log(`Finished building "${folder}" for production.`);
+
+      return true;
     } catch (e) {
       console.error(e);
       console.error(`Failed to build "${folder}" for production.`);
-      process.exit(1);
+      return false;
+    } finally {
+      process.chdir(oldCwd);
     }
-
-    process.chdir(oldCwd);
-    return true;
   }
 
-  function buildFolderOfPackages() {
+  async function buildFolderOfPackages() {
     const folders = fs.readdirSync(packageFolder, { withFileTypes: true }).filter(fileName => {
       return (
         fileName.isDirectory() &&
@@ -1002,17 +1008,19 @@ async function build(packageFolder) {
       );
     });
 
-    folders.forEach(folder => {
+    for (const folder of folders) {
       const folderToBuild = path.join(packageFolder, folder.name);
-      if (!buildPackage(folderToBuild)) {
-        console.error(`"${folderToBuild}" does not contain a package. Not building.`);
-      }
-    });
+      if (!(await buildPackage(folderToBuild))) return false;
+    }
     return folders.length !== 0;
   }
 
-  if (!(buildPackage(packageFolder) || buildFolderOfPackages())) {
-    console.error(`"${packageFolder}" does not contain a package or packages. Not building.`);
+  const built = fs.existsSync(path.join(packageFolder, 'package.json'))
+    ? await buildPackage(packageFolder)
+    : await buildFolderOfPackages();
+  if (!built) {
+    console.error(`Failed to build package or packages in "${packageFolder}".`);
+    return 1;
   }
 
   return 0;
@@ -1484,11 +1492,39 @@ function storybook_build(packageFolder) {
  * Run tests.
  *
  * @param packageFolder {string} - folder where the package is.
+ * @param {{ run?: boolean, watch?: boolean, exclude?: string[] }} options - headlamp-plugin SDK test options.
  * @returns {0 | 1} Exit code, where 0 is success, 1 is failure.
  */
-function test(packageFolder) {
-  const script = `vitest -c node_modules/@kinvolk/headlamp-plugin/config/vite.config.mjs`;
-  return runScriptOnPackages(packageFolder, 'test', script, { UNDER_TEST: 'true' });
+function test(packageFolder, options) {
+  return runScriptOnPackages(packageFolder, 'test', 'vitest', { UNDER_TEST: 'true' }, () => {
+    const configuration = readTestConfiguration(process.cwd());
+    const watch = options.run ? false : options.watch ?? configuration.watch;
+    const exclude = [...new Set([...configuration.exclude, ...(options.exclude || [])])];
+    const packagePath = require.resolve('vitest/package.json');
+    const packageJson = require(packagePath);
+    const bin = typeof packageJson.bin === 'string' ? packageJson.bin : packageJson.bin?.vitest;
+    if (typeof bin !== 'string') {
+      throw new Error('Vitest has no CLI entry point. Reinstall @kinvolk/headlamp-plugin.');
+    }
+    const entry = path.resolve(path.dirname(packagePath), bin);
+    if (!fs.existsSync(entry)) {
+      throw new Error(`Vitest CLI is missing at "${entry}". Reinstall @kinvolk/headlamp-plugin.`);
+    }
+    const mode = watch === undefined ? [] : watch ? ['--watch'] : ['--run'];
+    return {
+      file: process.execPath,
+      args: [
+        entry,
+        '--config',
+        path.resolve(__dirname, '..', 'config', 'test.config.mjs'),
+        ...mode,
+      ],
+      env: {
+        PWD: process.cwd(),
+        HEADLAMP_TEST_CONFIGURATION: JSON.stringify({ ...configuration, exclude, watch }),
+      },
+    };
+  });
 }
 
 /**
@@ -2115,15 +2151,49 @@ yargs(process.argv.slice(2))
     'test [package]',
     'Test. <package> defaults to current working directory.' + ' Can also be a folder of packages.',
     yargs => {
-      yargs.positional('package', {
-        describe: 'Package to test',
-        type: 'string',
-        default: '.',
-      });
+      return yargs
+        .parserConfiguration({ 'populate--': true })
+        .positional('package', {
+          describe: 'Package to test',
+          type: 'string',
+          default: '.',
+        })
+        .option('run', {
+          describe: 'Run tests once instead of watching.',
+          type: 'boolean',
+        })
+        .option('watch', {
+          describe: 'Watch and rerun tests when files change.',
+          type: 'boolean',
+        })
+        .conflicts('run', 'watch')
+        .option('exclude', {
+          describe: 'Add an excluded test-file glob. Repeat to exclude more patterns.',
+          type: 'string',
+          array: true,
+          nargs: 1,
+        })
+        .check(argv => {
+          if (argv['--']?.length) {
+            throw new Error(
+              'Use headlamp-plugin SDK test options or headlamp.test; runner arguments are not supported.'
+            );
+          }
+          return true;
+        })
+        .example(
+          '$0 test --run --exclude "e2e/**"',
+          'Run tests once with headlamp-plugin SDK options'
+        )
+        .example('$0 test', 'Use the package.json headlamp.test configuration');
     },
     argv => {
       // @ts-ignore
-      process.exitCode = test(argv.package);
+      process.exitCode = test(argv.package, {
+        run: argv.run,
+        watch: argv.watch,
+        exclude: argv.exclude,
+      });
     }
   )
   .command(
@@ -2212,7 +2282,12 @@ yargs(process.argv.slice(2))
         if (URL) {
           // Single plugin installation
           try {
-            await PluginManager.install(URL, folderName, headlampVersion, progressCallback);
+            await PluginManager.install(URL, folderName, headlampVersion, data => {
+              if (data.type === 'error') {
+                process.exitCode = 1;
+              }
+              progressCallback(data);
+            });
           } catch (e) {
             console.error(e.message);
             process.exit(1); // Exit with error status
@@ -2226,6 +2301,7 @@ yargs(process.argv.slice(2))
               error: error.message,
               stack: error.stack,
             });
+            if (!watch) process.exitCode = 1;
           }
 
           if (watch) {
@@ -2265,7 +2341,7 @@ yargs(process.argv.slice(2))
     }
   )
   .command(
-    'update <pluginName>',
+    'update <pluginName> [folderName] [headlampVersion]',
     'Update a plugin to the latest version',
     yargs => {
       yargs
@@ -2289,9 +2365,17 @@ yargs(process.argv.slice(2))
     },
     async argv => {
       const { pluginName, folderName, headlampVersion, quiet } = argv;
+      const NO_UPDATES_MESSAGE = 'No updates available';
       const progressCallback = quiet
         ? null
         : data => {
+            if (data.type === 'error') {
+              if (data.message === NO_UPDATES_MESSAGE) {
+                console.log(data.message);
+                return;
+              }
+              process.exitCode = 1;
+            }
             if (data.type === 'error' || data.type === 'success') {
               console.error(data.type, ':', data.message);
             }
@@ -2299,6 +2383,9 @@ yargs(process.argv.slice(2))
       try {
         await PluginManager.update(pluginName, folderName, headlampVersion, progressCallback);
       } catch (e) {
+        if (e instanceof Error && e.message === NO_UPDATES_MESSAGE) {
+          return;
+        }
         console.error(e.message);
         process.exit(1); // Exit with error status
       }
@@ -2328,6 +2415,9 @@ yargs(process.argv.slice(2))
       const progressCallback = quiet
         ? null
         : data => {
+            if (data.type === 'error') {
+              process.exitCode = 1;
+            }
             if (data.type === 'error' || data.type === 'success') {
               console.error(data.type, ':', data.message);
             }
@@ -2358,6 +2448,11 @@ yargs(process.argv.slice(2))
     async argv => {
       const { folderName, json } = argv;
       const progressCallback = data => {
+        if (data.type === 'error') {
+          process.exitCode = 1;
+          console.error(`${data.type}: ${data.message}`);
+          return;
+        }
         if (json) {
           console.log(JSON.stringify(data.data));
         } else {

@@ -22,15 +22,16 @@ import { Redirect, Route, RouteProps, Switch, useHistory } from 'react-router-do
 import { getProductName } from '../../helpers/getProductInfo';
 import { getCluster, getSelectedClusters } from '../../lib/cluster';
 import { useCluster, useClustersConf } from '../../lib/k8s';
-import { testAuth } from '../../lib/k8s/api/v1/clusterApi';
-import { NotFoundRoute } from '../../lib/router';
+import { getClusterAuthQueryState } from '../../lib/k8s/clusterAuthType';
 import { createRouteURL } from '../../lib/router/createRouteURL';
 import { getDefaultRoutes } from '../../lib/router/getDefaultRoutes';
 import { getRoutePath } from '../../lib/router/getRoutePath';
 import { getRouteUseClusterURL } from '../../lib/router/getRouteUseClusterURL';
+import { NotFoundRoute } from '../../lib/router/notFoundRoute';
 import { Route as RouteType } from '../../lib/router/Route';
 import { useTypedSelector } from '../../redux/hooks';
 import { uiSlice } from '../../redux/uiSlice';
+import { testAuthWithRetry } from '../authchooser/testAuthWithRetry';
 import ErrorBoundary from '../common/ErrorBoundary';
 import ErrorComponent from '../common/ErrorPage';
 import { useSidebarItem } from '../Sidebar';
@@ -148,7 +149,25 @@ interface AuthRouteProps {
   [otherProps: string]: any;
 }
 
-function AuthRoute(props: AuthRouteProps) {
+export function getAuthRedirectRoute(
+  currentCluster: string | null,
+  clusterConf: { auth_type?: string; uses_service_account_token?: boolean } | null,
+  isError: boolean,
+  isExplicitAuthError: boolean
+) {
+  if (!currentCluster) {
+    return 'chooser';
+  }
+  if (clusterConf?.auth_type === 'oidc') {
+    return 'login';
+  }
+  if (isError && isExplicitAuthError && !clusterConf?.uses_service_account_token) {
+    return 'token';
+  }
+  return 'login';
+}
+
+export function AuthRoute(props: AuthRouteProps) {
   const {
     children,
     sidebar,
@@ -160,42 +179,49 @@ function AuthRoute(props: AuthRouteProps) {
 
   useSidebarItem(sidebar, computedMatch);
   const cluster = useCluster();
+  const config = useTypedSelector(state => state.config);
+  const clusters = useClustersConf();
+  const { clusterConfig: clusterConf, queryKey: authQueryKey } = getClusterAuthQueryState(
+    cluster,
+    config,
+    clusters
+  );
+  const configQuery = useQuery({
+    queryKey: ['cluster-fetch'],
+    queryFn: async () => undefined,
+    enabled: false,
+  });
+  const isConfigPending = configQuery.isPending || configQuery.isFetching;
   const query = useQuery({
-    queryKey: ['auth', cluster],
-    queryFn: () => testAuth(cluster!),
-    enabled: !!cluster && requiresAuth,
+    // Public policy and origin only: credential writes reset this cache separately.
+    queryKey: authQueryKey,
+    queryFn: () => testAuthWithRetry(cluster!),
+    enabled: !!cluster && requiresAuth && (!!clusterConf || !isConfigPending),
     retry: 0,
   });
 
-  const clusters = useClustersConf();
   const currentCluster = getCluster();
-  const clusterConf = currentCluster && clusters ? clusters[currentCluster] : null;
   const authError = query.error as any;
   const isExplicitAuthError = [401, 403].includes(authError?.status);
 
   // Once the cluster successfully accepts the token, clear the flag that marked
   // previous OIDC sign-in as rejected by the API server. See Issue #2848
   React.useEffect(() => {
-    if (cluster && clusters?.[cluster]?.auth_type === 'oidc' && query.isSuccess) {
+    if (cluster && clusterConf?.auth_type === 'oidc' && query.isSuccess) {
       try {
         sessionStorage.removeItem(`oidc-login-attempted.${cluster}`);
       } catch {
         // sessionStorage unavailable (e.g. private browsing with strict settings).
       }
     }
-  }, [cluster, clusters, query.isSuccess]);
+  }, [cluster, clusterConf?.auth_type, query.isSuccess]);
 
-  let redirectRoute: string;
-
-  if (!currentCluster) {
-    redirectRoute = 'chooser';
-  } else if (clusterConf?.auth_type === 'oidc') {
-    redirectRoute = 'login';
-  } else if (query.isError && isExplicitAuthError) {
-    redirectRoute = 'token';
-  } else {
-    redirectRoute = 'login';
-  }
+  const redirectRoute = getAuthRedirectRoute(
+    currentCluster,
+    clusterConf ?? null,
+    query.isError,
+    isExplicitAuthError
+  );
 
   function getRenderer({ location }: RouteProps) {
     if (!requiresAuth) {
