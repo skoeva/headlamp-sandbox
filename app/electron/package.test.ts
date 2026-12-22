@@ -26,13 +26,17 @@ const packageJson = JSON.parse(
   version: string;
   build: {
     artifactName: string;
+    files: string[];
     linux: {
       executableName?: string;
     };
   };
   /** Dependency lifecycle scripts explicitly approved by npm. */
   allowScripts?: Record<string, boolean>;
+  /** Desktop package scripts keyed by lifecycle or command name. */
   scripts: Record<string, string>;
+  /** Unbundled runtime dependencies (expected to be absent because esbuild bundles Electron code). */
+  dependencies?: Record<string, string>;
   /** Desktop build dependencies keyed by package name. */
   devDependencies: Record<string, string>;
   optionalDependencies: Record<string, string>;
@@ -54,27 +58,47 @@ const require = createRequire(import.meta.url);
 const { expandMsiArtifactName } = require('../windows/msi/artifact-name.js') as {
   expandMsiArtifactName: (pattern: string, options: Record<string, string>) => string;
 };
+const { getWindowsCompliantVersion } = require('electron-wix-msi/lib/utils/version-util') as {
+  /**
+   * @param version Application version including any prerelease identifier.
+   * @returns The numeric Windows installer version, which cannot distinguish release stages.
+   */
+  getWindowsCompliantVersion: (version: string) => string;
+};
 
 describe('desktop package configuration', () => {
-  it('allows only the Electron install script', () => {
+  it('configures Electron lazy installation', () => {
     const packageLock = JSON.parse(
       fs.readFileSync(new URL('../package-lock.json', import.meta.url), 'utf8')
     );
     const lockedElectron = packageLock.packages['node_modules/electron'];
 
-    expect(packageJson.allowScripts).toEqual({ electron: true });
-    expect(lockedElectron.hasInstallScript).toBe(true);
+    expect(packageJson.scripts['electron:install']).toBe('node scripts/install-electron.js');
+    for (const script of [
+      'prebuild',
+      'predev',
+      'predev:debug',
+      'predev-only-app',
+      'predev-only-app:debug',
+      'prepackage',
+      'prepackage:prepared',
+      'pretest',
+      'pretest:oauth-coverage',
+    ]) {
+      expect(packageJson.scripts[script]).toBe('npm run electron:install');
+    }
+    expect(lockedElectron.hasInstallScript).toBeUndefined();
     expect(packageJson.devDependencies.electron).toBe(`^${lockedElectron.version}`);
   });
 
-  it('has the Electron binary installed by its approved script', () => {
+  it('has the Electron binary installed by its explicit install command', () => {
     const electronDirectory = new URL('../node_modules/electron/', import.meta.url);
     const electronPackage = JSON.parse(
       fs.readFileSync(new URL('package.json', electronDirectory), 'utf8')
     );
     const executablePath = fs.readFileSync(new URL('path.txt', electronDirectory), 'utf8').trim();
 
-    expect(electronPackage.scripts.postinstall).toBe('node install.js');
+    expect(electronPackage.bin['install-electron']).toBe('install.js');
     expect(fs.existsSync(new URL(`dist/${executablePath}`, electronDirectory))).toBe(true);
   });
 
@@ -137,8 +161,35 @@ describe('desktop package configuration', () => {
     ).toBe(`${packageJson.productName}-${packageJson.version}-win-x64.msi`);
   });
 
+  it.each(['0.47.0-alpha.1', '0.47.0-beta.1', '0.47.0-rc.1'])(
+    'preserves %s in Windows installer artifact names',
+    version => {
+      expect(
+        expandMsiArtifactName(packageJson.build.artifactName, {
+          name: packageJson.name,
+          productName: packageJson.productName,
+          version,
+          os: 'win',
+          arch: 'x64',
+        })
+      ).toBe(`${packageJson.productName}-${version}-win-x64.msi`);
+    }
+  );
+
+  it.each(['0.47.0-alpha.1', '0.47.0-beta.1', '0.47.0-rc.1'])(
+    'converts %s to a numeric Windows MSI version',
+    version => {
+      expect(getWindowsCompliantVersion(version)).toBe('0.47.0.0');
+    }
+  );
+
   it('derives the Linux executable name from package metadata', () => {
     expect(packageJson.build.linux.executableName).toBeUndefined();
+  });
+
+  it('does not package redundant node_modules alongside esbuild bundles', () => {
+    expect(packageJson.dependencies).toBeUndefined();
+    expect(packageJson.build.files).toContain('!**/node_modules/**');
   });
 
   it('does not pin dependencies to private Azure registries', () => {

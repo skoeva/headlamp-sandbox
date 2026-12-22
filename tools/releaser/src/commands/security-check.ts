@@ -1,3 +1,19 @@
+/*
+ * Copyright 2025 The Kubernetes Authors
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
 import chalk from 'chalk';
 import {
   checkBackendVulnerabilities,
@@ -37,9 +53,7 @@ export async function securityCheck(): Promise<void> {
   console.log('');
 
   if (skipped.length > 0) {
-    console.log(
-      chalk.yellow(`ℹ️  ${skipped.length} check(s) skipped (see warnings above)`)
-    );
+    console.log(chalk.yellow(`ℹ️  ${skipped.length} check(s) skipped (see warnings above)`));
   }
 
   if (failed.length > 0) {
@@ -48,7 +62,9 @@ export async function securityCheck(): Promise<void> {
   }
 
   if (skipped.length === results.length) {
-    console.log(chalk.yellow('⚠️  All security checks were skipped; nothing was actually verified'));
+    console.log(
+      chalk.yellow('⚠️  All security checks were skipped; nothing was actually verified')
+    );
     return;
   }
 

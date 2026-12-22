@@ -20,8 +20,10 @@ import configReducer, {
   defaultTableRowsPerPageOptions,
   initialState,
   setAppSettings,
+  setClusterUseToken,
   setConfig,
   setStatelessConfig,
+  setStatelessConfigError,
 } from './configSlice';
 
 describe('configSlice', () => {
@@ -38,6 +40,52 @@ describe('configSlice', () => {
     expect(nextState.clusters).toEqual(clusters);
   });
 
+  it('stores the auth result on the browser connection that shadows a registered connection', () => {
+    const server = { name: 'shared', server: 'https://server.example', auth_type: '' };
+    const browser = { ...server, server: 'https://browser.example' };
+    const state = {
+      ...initialState,
+      clusters: { shared: server },
+      statelessClusters: { shared: browser },
+    };
+    const result = configReducer(state, setClusterUseToken({ cluster: browser, useToken: true }));
+    expect(result.statelessClusters?.shared.useToken).toBe(true);
+    expect(result.clusters?.shared).toEqual(server);
+    expect(configReducer(result, setClusterUseToken({ cluster: server, useToken: false }))).toBe(
+      result
+    );
+  });
+
+  it('updates source definitions independently and keeps them on partial config updates', () => {
+    const clusterSources = [
+      { id: 'fleet', label: 'Fleet', nameLabel: 'Cluster', configured: true },
+    ];
+    const updated = configReducer(initialState, setConfig({ clusters: {}, clusterSources }));
+    expect(updated.clusterSources).toEqual(clusterSources);
+    const partial = configReducer(
+      updated,
+      setConfig({ clusters: { legacy: { name: 'legacy', auth_type: '' } } })
+    );
+    expect(partial.clusterSources).toEqual(clusterSources);
+    expect(
+      configReducer(partial, setConfig({ clusters: {}, clusterSources: [] })).clusterSources
+    ).toEqual([]);
+  });
+
+  it('invalidates stored readiness when dynamic mode is disabled and re-enabled', () => {
+    let state = configReducer(
+      initialState,
+      setConfig({ clusters: {}, isDynamicClusterEnabled: true })
+    );
+    state = configReducer(state, setStatelessConfig({ statelessClusters: {} }));
+    expect(state.statelessConfigLoaded).toBe(true);
+    state = configReducer(state, setConfig({ clusters: {}, isDynamicClusterEnabled: false }));
+    expect(state.statelessConfigLoaded).toBe(false);
+    state = configReducer(state, setConfig({ clusters: {}, isDynamicClusterEnabled: true }));
+    expect(state.statelessClusters).toBeNull();
+    expect(state.statelessConfigLoaded).toBe(false);
+  });
+
   it('should handle setConfig with isDynamicClusterEnabled', () => {
     const clusters: ConfigState['clusters'] = {
       'cluster-1': { name: 'cluster-1' } as Cluster,
@@ -48,6 +96,20 @@ describe('configSlice', () => {
     );
     expect(nextState.clusters).toEqual(clusters);
     expect(nextState.isDynamicClusterEnabled).toBe(true);
+  });
+
+  it('should handle setConfig with namespaceDiscoveryEnabled', () => {
+    expect(initialState.namespaceDiscoveryEnabled).toBe(false);
+
+    const enabled = configReducer(
+      initialState,
+      setConfig({ clusters: {}, namespaceDiscoveryEnabled: true })
+    );
+    expect(enabled.namespaceDiscoveryEnabled).toBe(true);
+
+    // Omitting the field keeps the previous value.
+    const unchanged = configReducer(enabled, setConfig({ clusters: {} }));
+    expect(unchanged.namespaceDiscoveryEnabled).toBe(true);
   });
 
   it('should handle setConfig with oidcAutoLogin', () => {
@@ -157,6 +219,20 @@ describe('configSlice', () => {
     expect(state.isDynamicClusterEnabled).toBe(true);
   });
 
+  it('should update and clear backstageOrigin while preserving it when omitted', () => {
+    let state = configReducer(
+      initialState,
+      setConfig({ clusters: {}, backstageOrigin: 'https://backstage.example.com' })
+    );
+    expect(state.backstageOrigin).toBe('https://backstage.example.com');
+
+    state = configReducer(state, setConfig({ clusters: {} }));
+    expect(state.backstageOrigin).toBe('https://backstage.example.com');
+
+    state = configReducer(state, setConfig({ clusters: {}, backstageOrigin: '' }));
+    expect(state.backstageOrigin).toBe('');
+  });
+
   it('should handle setStatelessConfig', () => {
     const statelessClusters: ConfigState['statelessClusters'] = {
       'stateless-1': { name: 'stateless-1' } as Cluster,
@@ -164,6 +240,21 @@ describe('configSlice', () => {
     };
     const nextState = configReducer(initialState, setStatelessConfig({ statelessClusters }));
     expect(nextState.statelessClusters).toEqual(statelessClusters);
+  });
+
+  it('preserves full-load errors when a partial kubeconfig import updates the map', () => {
+    const failed = configReducer(
+      initialState,
+      setStatelessConfigError('other stored contexts could not load')
+    );
+    const partial = configReducer(
+      failed,
+      setStatelessConfig({
+        statelessClusters: { imported: { name: 'imported', auth_type: '' } },
+      })
+    );
+    expect(partial.statelessClusters).toHaveProperty('imported');
+    expect(partial.statelessConfigError).toBe('other stored contexts could not load');
   });
 
   describe('setAppSettings', () => {
@@ -197,7 +288,8 @@ describe('configSlice', () => {
 
       const storedSettings = JSON.parse(localStorage.getItem('settings') || '{}');
       expect(storedSettings.tableRowsPerPageOptions).toEqual(defaultTableRowsPerPageOptions);
-      expect(storedSettings.timezone).toEqual(initialState.settings.timezone);
+      expect(storedSettings).not.toHaveProperty('timezone');
+      expect(nextState.userSettings).toEqual(settings);
     });
 
     it('should handle setAppSettings with expandLargeGraph and update localStorage', () => {
@@ -210,6 +302,19 @@ describe('configSlice', () => {
 
       const storedSettings = JSON.parse(localStorage.getItem('settings') || '{}');
       expect(storedSettings.expandLargeGraph).toBe(true);
+    });
+
+    it('should enable tutorialTooltips by default', () => {
+      expect(initialState.settings.tutorialTooltips).toBe(true);
+    });
+
+    it('should handle setAppSettings with tutorialTooltips and update localStorage', () => {
+      const nextState = configReducer(initialState, setAppSettings({ tutorialTooltips: false }));
+
+      expect(nextState.settings.tutorialTooltips).toBe(false);
+
+      const storedSettings = JSON.parse(localStorage.getItem('settings') || '{}');
+      expect(storedSettings.tutorialTooltips).toBe(false);
     });
   });
 

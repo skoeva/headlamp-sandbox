@@ -29,20 +29,29 @@ function setAppVersion(value: string) {
   localStorage.setItem('app_version', value);
 }
 
+/**
+ * Show notes for the installed desktop version and offer only stable app updates.
+ * @returns The release notes modal or update prompt, depending on the installed version.
+ */
 export default function ReleaseNotes() {
-  const { desktopApi } = window;
   const [releaseNotes, setReleaseNotes] = React.useState<string>('');
   const [releaseDownloadURL, setReleaseDownloadURL] = React.useState<string | null>(null);
   const [fetchingRelease, setFetchingRelease] = React.useState<boolean>(false);
   const [releaseFetchFailed, setReleaseFetchFailed] = React.useState<boolean>(false);
   const [skipFetch, setSkipFetch] = React.useState(false);
 
-  // network controller this makes sure if the github request is still lying around we
-  // abort it on fetch release skip press button click
-  const controller = new AbortController();
-  const signal = controller.signal;
+  // Holds the controller for whichever fetch is currently in flight, so
+  // skipUpdateHandler below can always abort the real request. A plain
+  // `const controller = new AbortController()` in the render body would be
+  // re-created every render; by the time a user actually clicks Skip (after
+  // the 5s timeout has already triggered a re-render), that variable would
+  // point at a controller that was never passed to any fetch() call, and
+  // abort() on it would silently do nothing to the request actually in
+  // flight.
+  const controllerRef = React.useRef<AbortController | null>(null);
 
   React.useEffect(() => {
+    const { desktopApi } = window;
     if (desktopApi) {
       desktopApi.receive(
         'appConfig',
@@ -54,12 +63,10 @@ export default function ReleaseNotes() {
           }
 
           /**
-           * Fetches latest github release and sets the releaseNotes plus releaseDownloadURL.
-           *
-           * Also sets the following state whilst running:
-           * - fetchingRelease
-           * - releaseFetchFailed
-           * - skipFetch
+           * Find the highest stable application version, ignoring package releases
+           * and prereleases even if GitHub's prerelease flag is missing. Fetch
+           * the installed version's notes separately after an upgrade.
+           * @returns A promise that settles after the lookup updates the component state.
            */
           async function fetchRelease() {
             // attach a timeout which checks after 5 seconds of fetching release
@@ -67,6 +74,10 @@ export default function ReleaseNotes() {
             const timeoutID = setTimeout(() => {
               setFetchingRelease(true);
             }, 5000);
+
+            const controller = new AbortController();
+            controllerRef.current = controller;
+            const signal = controller.signal;
 
             const githubReleaseURL = `https://api.github.com/repos/kinvolk/headlamp/releases`;
 
@@ -84,24 +95,43 @@ export default function ReleaseNotes() {
                 throw new Error('Network response was not ok');
               }
 
+              /** Fields used to separate app releases from packages in the shared feed. */
               type GithubRelease = {
+                /** Display name used only when no tag is available. */
                 name: string;
+                /** Canonical tag, including the leading `v` for application releases. */
+                tag_name?: string;
+                /** Explicit opt-out from stable updates, independent of the tag suffix. */
+                prerelease?: boolean;
+                /** Release page offered as the download destination. */
                 html_url: string;
+                /** Markdown notes for the installed version. */
                 body: string;
               };
 
               const releases: GithubRelease[] = await response.json();
 
-              // Get the latest release that is not headlamp-plugin or headlamp-helm.
-              const latestRelease = releases.find(
-                release => !release.name?.startsWith('headlamp-')
-              );
+              // Only stable application releases are update targets. The tag
+              // is authoritative; prerelease display names are also hidden
+              // from older clients by a "headlamp-" prefix.
+              let latestRelease: GithubRelease | undefined;
+              let latestVersion = currentBuildAppVersion;
+              for (const release of releases) {
+                if (release.prerelease) {
+                  continue;
+                }
+                const version = (release.tag_name || release.name)?.replace(/^v/, '');
+                if (
+                  semver.valid(version) &&
+                  semver.prerelease(version) === null &&
+                  semver.gt(version, latestVersion)
+                ) {
+                  latestRelease = release;
+                  latestVersion = version;
+                }
+              }
 
-              if (
-                latestRelease &&
-                semver.gt(latestRelease.name, currentBuildAppVersion) &&
-                !import.meta.env.FLATPAK_ID
-              ) {
+              if (latestRelease && !import.meta.env.FLATPAK_ID) {
                 setReleaseDownloadURL(latestRelease.html_url);
               }
 
@@ -133,6 +163,9 @@ export default function ReleaseNotes() {
                     releaseNotes = notes;
                   }
                 } catch (err) {
+                  if ((err as Error)?.name === 'AbortError') {
+                    throw err;
+                  }
                   setReleaseFetchFailed(true);
                   console.error(
                     `Error getting release notes for version ${currentBuildAppVersion}:`,
@@ -155,8 +188,10 @@ export default function ReleaseNotes() {
                 setReleaseNotes(releaseNotes);
               }
             } catch (error) {
-              setReleaseFetchFailed(true);
-              console.error('Failed to fetch release:', error);
+              if ((error as Error)?.name !== 'AbortError') {
+                setReleaseFetchFailed(true);
+                console.error('Failed to fetch release:', error);
+              }
               clearTimeout(timeoutID);
               setFetchingRelease(false);
             }
@@ -171,32 +206,39 @@ export default function ReleaseNotes() {
         }
       );
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [fetchingRelease, skipFetch]);
 
   React.useEffect(() => {
-    desktopApi?.send('appConfig');
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    window.desktopApi?.send('appConfig');
   }, []);
 
   return (
     <>
-      {
+      {/* Suppressed while the modal is open: both can be set from the same
+          fetch, but the Snackbar's default z-index (theme.zIndex.snackbar)
+          sits above the dialog's (theme.zIndex.modal), so it would render on
+          top of — and remain mouse-clickable behind — a modal that's
+          otherwise supposed to be exclusive. */}
+      {!releaseNotes && (
         <UpdatePopup
           releaseDownloadURL={releaseDownloadURL || ''}
           fetchingRelease={fetchingRelease}
           releaseFetchFailed={releaseFetchFailed}
           skipUpdateHandler={() => {
-            // abort the github release fetch
-            controller.abort();
-            setSkipFetch(false);
+            // abort the github release fetch that's actually in flight
+            controllerRef.current?.abort();
+            setSkipFetch(true);
             setFetchingRelease(false);
           }}
         />
-      }
+      )}
       {releaseNotes && (
         <React.Suspense fallback={null}>
-          <ReleaseNotesModal releaseNotes={releaseNotes} appVersion={getAppVersion()} />
+          <ReleaseNotesModal
+            releaseNotes={releaseNotes}
+            appVersion={getAppVersion()}
+            onClose={() => setReleaseNotes('')}
+          />
         </React.Suspense>
       )}
     </>

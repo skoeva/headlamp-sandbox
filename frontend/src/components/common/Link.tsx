@@ -16,7 +16,8 @@
 
 import MuiLink from '@mui/material/Link';
 import { useQueryClient } from '@tanstack/react-query';
-import React from 'react';
+import { parsePath } from 'history';
+import React, { useEffect, useState } from 'react';
 import { Link as RouterLink } from 'react-router-dom';
 import { formatClusterPathParam, getCluster, getSelectedClusters } from '../../lib/cluster';
 import { kubeObjectQueryKey, useEndpoints } from '../../lib/k8s/api/v2/hooks';
@@ -25,9 +26,38 @@ import type { RouteURLProps } from '../../lib/router/createRouteURL';
 import { createRouteURL } from '../../lib/router/createRouteURL';
 import { useTypedSelector } from '../../redux/hooks';
 import { Activity } from '../activity/Activity';
-import { canRenderDetails, KubeObjectDetails } from '../resourceMap/details/KubeNodeDetails';
+import { canRenderDetails } from '../resourceMap/details/supportedKinds';
 import { KubeIcon } from '../resourceMap/kubeIcon/KubeIcon';
 import { LightTooltip } from './Tooltip';
+
+type KubeObjectDetailsProps = {
+  resource: {
+    kind: string;
+    cluster?: string;
+    metadata: { name: string; namespace?: string };
+  };
+  customResourceDefinition?: string;
+};
+
+function KubeObjectDetailsLoader(props: KubeObjectDetailsProps) {
+  const [Details, setDetails] = useState<React.ElementType<KubeObjectDetailsProps> | null>(null);
+
+  useEffect(() => {
+    let mounted = true;
+
+    void import('../resourceMap/details/KubeNodeDetails').then(({ KubeObjectDetails }) => {
+      if (mounted) {
+        setDetails(() => KubeObjectDetails);
+      }
+    });
+
+    return () => {
+      mounted = false;
+    };
+  }, []);
+
+  return Details ? <Details {...props} /> : null;
+}
 
 export interface LinkBaseProps {
   /** The tooltip to display on hover. If true, the tooltip will be the link's text. */
@@ -76,7 +106,9 @@ function KubeObjectLink(props: {
           name,
         });
         // prepopulate the query cache with existing object
-        client.setQueryData(key, kubeObject);
+        if (kubeObject._class().kind !== 'Secret' || !('dataCount' in kubeObject.jsonData)) {
+          client.setQueryData(key, kubeObject);
+        }
         // and invalidate it (mark as stale)
         // so that the latest version will be downloaded in the background
         client.invalidateQueries({ queryKey: key });
@@ -87,7 +119,7 @@ function KubeObjectLink(props: {
         }
       }}
       component={RouterLink}
-      to={kubeObject.getDetailsLink()}
+      to={parsePath(kubeObject.getDetailsLink())}
       {...otherProps}
     >
       {props.children || kubeObject!.getName()}
@@ -116,21 +148,46 @@ function PureLink(
     ...otherProps
   } = props as LinkObjectProps;
 
+  const settingsRoute =
+    routeName === 'settingsCluster' || routeName === 'settingsClusterHomeContext';
+  const explicitSettingsCluster = params.cluster ?? activeCluster;
   const finalParams = activeCluster
     ? {
         ...params,
-        cluster: formatClusterPathParam(getSelectedClusters(), activeCluster),
+        cluster: settingsRoute ? explicitSettingsCluster : undefined,
+        clusterPathParam: formatClusterPathParam(getSelectedClusters(), activeCluster),
       }
     : params;
 
   const searchString = typeof search === 'object' ? new URLSearchParams(search).toString() : search;
+  const destination = parsePath(createRouteURL(routeName, finalParams));
+  const mergedSearch =
+    destination.search && searchString ? new URLSearchParams(destination.search) : undefined;
+  if (mergedSearch) {
+    const supplied = new URLSearchParams(searchString);
+    for (const key of new Set(supplied.keys())) {
+      if (key !== 'c' || !settingsRoute || explicitSettingsCluster === undefined) {
+        mergedSearch.delete(key);
+        supplied.getAll(key).forEach(value => mergedSearch.append(key, value));
+      }
+    }
+  }
+  const settingsSearch =
+    settingsRoute && explicitSettingsCluster !== undefined
+      ? new URLSearchParams(mergedSearch ?? searchString ?? destination.search)
+      : undefined;
+  if (settingsSearch) settingsSearch.set('c', explicitSettingsCluster);
 
   return (
     <MuiLink
       component={RouterLink}
       to={{
-        pathname: createRouteURL(routeName, finalParams),
-        search: searchString,
+        ...destination,
+        search: settingsSearch
+          ? `?${settingsSearch}`
+          : mergedSearch
+          ? `?${mergedSearch}`
+          : searchString || destination.search,
         state,
       }}
       {...otherProps}
@@ -192,12 +249,16 @@ export default function Link(props: React.PropsWithChildren<LinkProps | LinkObje
               : { kind, metadata: { name, namespace }, cluster };
 
           Activity.launch({
-            id:
-              'details' +
-              selectedResource.kind +
-              ' ' +
-              selectedResource.metadata.name +
+            // Resources with the same name can live in other namespaces, and all custom
+            // resources share one kind, so both are part of the drawer id.
+            id: [
+              'details',
+              selectedResource.kind,
+              selectedResource.customResourceDefinition,
               selectedResource.cluster,
+              selectedResource.metadata.namespace,
+              selectedResource.metadata.name,
+            ].join('/'),
             kind: 'details',
             title: selectedResource.kind + ' ' + selectedResource.metadata.name,
             hideTitleInHeader: true,
@@ -205,7 +266,7 @@ export default function Link(props: React.PropsWithChildren<LinkProps | LinkObje
             cluster: selectedResource.cluster,
             temporary: true,
             content: (
-              <KubeObjectDetails
+              <KubeObjectDetailsLoader
                 resource={{
                   kind: selectedResource.kind,
                   metadata: {

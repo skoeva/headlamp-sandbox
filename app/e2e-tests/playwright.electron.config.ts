@@ -16,6 +16,8 @@
 
 import { defineConfig, devices } from '@playwright/test';
 
+process.env.PLAYWRIGHT_TEST_MODE = 'app';
+
 /**
  * Config for the desktop (Electron) app's e2e specs: this suite launches a
  * real Electron binary against a real minikube cluster via
@@ -26,6 +28,7 @@ import { defineConfig, devices } from '@playwright/test';
 export default defineConfig({
   testDir: './tests',
   testMatch: [
+    'appMenuZoom.spec.ts',
     'backendToken.spec.ts',
     'buildManifest.spec.ts',
     'buildManifestProduct.spec.ts',
@@ -33,16 +36,21 @@ export default defineConfig({
     'configDirectories.spec.ts',
     'namespaces.spec.ts',
     'clusterAutoConnect.spec.ts',
+    'clusterProxy.spec.ts',
     'clusterRegistration.spec.ts',
     'externalBackendToken.spec.ts',
     'pluginSecureStorage.spec.ts',
+    'pluginManager.spec.ts',
+    'pluginMenuReload.spec.ts',
     'listenerCleanup.spec.ts',
     'runCommand.spec.ts',
     'updateChecks.spec.ts',
     'oauthProvider.spec.ts',
+    'githubOAuth.spec.ts',
     'protocolScheme.spec.ts',
     'frontendBuild.spec.ts',
     'kubeConfigImport.spec.ts',
+    'releaseNotes.spec.ts',
     'runtimeProductIdentity.spec.ts',
   ],
   timeout: 60 * 1000,

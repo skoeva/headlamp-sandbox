@@ -14,19 +14,23 @@
  * limitations under the License.
  */
 
+import {
+  addToPath,
+  defaultKubeConfigsDir,
+  defaultPluginsDir,
+  defaultUserPluginsDir,
+  getPluginBinDirectories,
+  isExistingDirectory,
+  isPathWithinDirectory,
+  setAppConfigDirName,
+  setExtraFileDownloadsEnabled,
+  setInstallationIntegrityEnabled,
+  setLocalhostDownloadsEnabledForTesting,
+  setPluginDataPath,
+} from '@headlamp-k8s/pluginctl/plugin-management';
 import { ChildProcessWithoutNullStreams, execFileSync, spawn } from 'child_process';
 import dotenv from 'dotenv';
-import {
-  app,
-  BrowserWindow,
-  dialog,
-  ipcMain,
-  Menu,
-  MenuItem,
-  MessageBoxOptions,
-  screen,
-  shell,
-} from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, Menu, MenuItem, screen, shell } from 'electron';
 import { IpcMainEvent, MenuItemConstructorOptions } from 'electron/main';
 import * as fsPromises from 'fs/promises';
 import * as net from 'net';
@@ -41,7 +45,7 @@ import {
   readProductMetadata,
   resolveBuildManifestPath,
 } from '../scripts/build-manifest';
-import { withBackendMemoryDefaults } from './backendMemory';
+import { readMacOSAppId } from '../scripts/product-metadata';
 import {
   observeInternalBackendReady,
   resolveBackendToken,
@@ -50,6 +54,7 @@ import {
 import { createCertificateSetup } from './certificates';
 import { setupClusterRegistrationHandler } from './cluster-registration';
 import { setupDevelopmentPluginsHandlers } from './developmentPlugins';
+import { cleanupGitHubOAuth, setupGitHubOAuth } from './githubOAuth';
 import { startWindowsVMDetection, waitForWindowsVMDetection } from './hardwareAcceleration';
 import i18n from './i18next.config';
 import {
@@ -58,26 +63,23 @@ import {
   readLegalDocument,
 } from './legal-documents';
 import { runListPluginsCommand } from './list-plugins';
+import {
+  type BackendPolicyCommandLine,
+  loadManagedPolicy,
+  logPolicyDiagnostics,
+  spawnBackendWithManagedPolicy,
+} from './managedPolicy';
 import MCPClient from './mcp/MCPClient';
 import { AppMenu, menusToTemplate } from './menu';
 import { filterUserOwnedPids } from './ownedProcesses';
-import {
-  addToPath,
-  ArtifactHubHeadlampPkg,
-  defaultKubeConfigsDir,
-  defaultPluginsDir,
-  defaultUserPluginsDir,
-  getMatchingExtraFiles,
-  getPluginBinDirectories,
-  PluginManager,
-  setAppConfigDirName,
-} from './plugin-management';
+import { PluginManagerEventListeners } from './pluginManagerIpc';
 import { readProtocolScheme } from './protocol';
 import { createProtocolHandler } from './protocolHandler';
+import { killAllProxies } from './proxies';
+import { createBeforeQuitHandler } from './quitCleanup';
 import {
-  addRunCmdConsent,
+  applyCommandEnvironment,
   environmentOverrides,
-  removeRunCmdConsent,
   runScript,
   setupRunCmdHandlers,
 } from './runCmd';
@@ -93,6 +95,7 @@ import {
   isTrayIconEnabled,
   setTrayIconEnabled,
 } from './tray';
+import { isAppUrl, isSafeExternalUrl } from './urlSafety';
 import windowSize from './windowSize';
 import {
   clampZoom,
@@ -109,6 +112,12 @@ if (process.env.APPIMAGE) {
 }
 
 setAppConfigDirName(pluginConfigDirName(app.getName(), isDev));
+setPluginDataPath(app.getPath('userData'));
+setExtraFileDownloadsEnabled(true);
+if (process.env.NODE_ENV === 'test') {
+  setLocalhostDownloadsEnabledForTesting(true);
+}
+setInstallationIntegrityEnabled(true);
 
 // On Linux, force the GTK 3 backend. Electron 36+ defaults to GTK 4, which
 // conflicts with GTK 2/3 symbols pulled into the process by IM modules and
@@ -161,6 +170,7 @@ const startUrl = (
   .replace(/\\/g, '/');
 
 const args = yargs(hideBin(process.argv))
+  .parserConfiguration({ 'duplicate-arguments-array': false })
   .command(
     'list-plugins',
     'List all static and user-added plugins.',
@@ -181,6 +191,38 @@ const args = yargs(hideBin(process.argv))
     'watch-plugins-changes': {
       describe: 'Reloads plugins when there are changes to them or their directory',
       type: 'boolean',
+    },
+    'cache-enabled': {
+      describe: 'Enable the backend Kubernetes cache',
+      type: 'boolean',
+    },
+    'default-dark-theme': {
+      describe: 'Default Headlamp theme when the user prefers dark mode',
+      type: 'string',
+    },
+    'default-light-theme': {
+      describe: 'Default Headlamp theme when the user prefers light mode',
+      type: 'string',
+    },
+    'force-theme': {
+      describe: 'Force a specific Headlamp theme',
+      type: 'string',
+    },
+    'log-level': {
+      describe: 'Backend log verbosity',
+      type: 'string',
+    },
+    'node-shell-image': {
+      describe: 'Default image used for node shell pods',
+      type: 'string',
+    },
+    'node-shell-namespace': {
+      describe: 'Default namespace used for node shell pods',
+      type: 'string',
+    },
+    'pod-debug-image': {
+      describe: 'Default image used for pod debug containers',
+      type: 'string',
     },
     port: {
       describe: 'Port for the backend server to listen on',
@@ -327,6 +369,8 @@ function isFromMainWindowFrame(
 ): boolean {
   return (
     !!window &&
+    !window.isDestroyed() &&
+    !!event.senderFrame &&
     event.sender === window.webContents &&
     event.senderFrame === window.webContents.mainFrame &&
     isTrustedDocumentUrl(event.senderFrame.url, startUrl)
@@ -342,447 +386,6 @@ const protocolHandler = createProtocolHandler({
   getMainWindow: () => mainWindow,
 });
 
-/**
- * `Action` is an interface for an action to be performed by the plugin manager.
- *
- * @interface
- * @property {string} identifier - The unique identifier for the action.
- * @property {'INSTALL' | 'UNINSTALL' | 'UPDATE' | 'LIST' | 'CANCEL' | 'GET'} action - The type of the action.
- * @property {string} [URL] - The URL for the action. Optional.
- * @property {string} [destinationFolder] - The destination folder for the action. Optional.
- * @property {string} [headlampVersion] - The version of Headlamp for the action. Optional.
- * @property {string} [pluginName] - The name of the plugin for the action. Optional.
- */
-interface Action {
-  identifier: string;
-  action: 'INSTALL' | 'UNINSTALL' | 'UPDATE' | 'LIST' | 'CANCEL' | 'GET';
-  URL?: string;
-  destinationFolder?: string;
-  headlampVersion?: string;
-  pluginName?: string;
-}
-
-/**
- * `ProgressResp` is an interface for progress response.
- *
- * @interface
- * @property {string} type - The type of the progress response.
- * @property {string} message - The message of the progress response.
- * @property {Record<string, any>} data - Additional data for the progress response. Optional.
- */
-interface ProgressResp {
-  type: string;
-  message: string;
-  data?: Record<string, any>;
-}
-
-/**
- * `PluginManagerEventListeners` is a class that manages event listeners for plugins-manager.
- *
- * @class
- */
-class PluginManagerEventListeners {
-  private cache: {
-    [key: string]: {
-      action: 'INSTALL' | 'UNINSTALL' | 'UPDATE' | 'LIST' | 'CANCEL';
-      progress: ProgressResp;
-      controller?: AbortController;
-      percentage?: number;
-    };
-  } = {};
-
-  constructor(private readonly window: BrowserWindow) {
-    this.cache = {};
-  }
-
-  /**
-   * Converts the progress response to a percentage.
-   *
-   * @param {ProgressResp} progress - The progress response object.
-   * @returns {number} The progress as a percentage.
-   */
-  private convertProgressToPercentage(progress: ProgressResp): number {
-    switch (progress.message) {
-      case 'Fetching Plugin Metadata':
-        return 20;
-      case 'Plugin Metadata Fetched':
-        return 30;
-      case 'Downloading Plugin':
-        return 50;
-      case 'Plugin Downloaded':
-        return 100;
-      default:
-        return 0;
-    }
-  }
-
-  /**
-   * Sets up event handlers for plugin-manager.
-   *
-   * @method
-   * @name setupEventHandlers
-   */
-  setupEventHandlers() {
-    ipcMain.on('plugin-manager', async (event, data) => {
-      if (!isFromMainWindowFrame(event, this.window)) {
-        return;
-      }
-      let eventData: Action;
-
-      try {
-        eventData = JSON.parse(data) as Action;
-      } catch (error) {
-        console.error('plugin-manager: failed to parse event data as JSON:', error);
-        return;
-      }
-
-      const { identifier, action } = eventData;
-      const updateCache = (progress: ProgressResp) => {
-        const percentage = this.convertProgressToPercentage(progress);
-        this.cache[identifier].progress = progress;
-        this.cache[identifier].percentage = percentage;
-      };
-
-      switch (action) {
-        case 'INSTALL':
-          this.handleInstall(eventData, updateCache);
-          break;
-        case 'UPDATE':
-          this.handleUpdate(eventData, updateCache);
-          break;
-        case 'UNINSTALL':
-          this.handleUninstall(eventData, updateCache);
-          break;
-        case 'LIST':
-          this.handleList(event, eventData);
-          break;
-        case 'CANCEL':
-          this.handleCancel(event, identifier);
-          break;
-        case 'GET':
-          this.handleGet(event, identifier);
-          break;
-        default:
-          console.error(`Unknown action: ${action}`);
-      }
-    });
-  }
-
-  /**
-   * Handles the installation process.
-   *
-   * @method
-   * @name handleInstall
-   * @private
-   */
-  private async handleInstall(eventData: Action, updateCache: (progress: ProgressResp) => void) {
-    const { identifier, URL, destinationFolder, headlampVersion, pluginName } = eventData;
-
-    if (!mainWindow) {
-      return { type: 'error', message: 'Main window is not available' };
-    }
-
-    if (!URL) {
-      return { type: 'error', message: 'URL is required' };
-    }
-
-    const controller = new AbortController();
-
-    this.cache[identifier] = {
-      action: 'INSTALL',
-      progress: { type: 'info', message: 'waiting for user consent' },
-      percentage: 0,
-      controller,
-    };
-
-    let pluginInfo: ArtifactHubHeadlampPkg | undefined = undefined;
-    try {
-      ensureCertificates();
-      pluginInfo = await PluginManager.fetchPluginInfo(URL, { signal: controller.signal });
-    } catch (error) {
-      console.error('Error fetching plugin info:', error);
-      dialog.showErrorBox(
-        i18n.t('Failed to fetch plugin info'),
-        i18n.t('An error occurred while fetching plugin info from {{  URL }}.', { URL })
-      );
-      return { type: 'error', message: 'Failed to fetch plugin info' };
-    }
-
-    const { matchingExtraFiles } = getMatchingExtraFiles(
-      pluginInfo?.extraFiles ? pluginInfo?.extraFiles : {}
-    );
-    const extraUrls = matchingExtraFiles.map(file => file.url);
-    const allUrls = [pluginInfo.archiveURL, ...extraUrls].join(', ');
-
-    const dialogOptions: MessageBoxOptions = {
-      type: 'question',
-      buttons: [i18n.t('Yes'), i18n.t('No')],
-      defaultId: 1,
-      title: i18n.t('Plugin Installation'),
-      message: i18n.t('Do you want to install the plugin "{{ pluginName }}"?', { pluginName }),
-      detail: i18n.t('You are about to install a plugin from: {{ url }}\nDo you want to proceed?', {
-        url: allUrls,
-      }),
-    };
-
-    let userChoice: number;
-    try {
-      const answer = await dialog.showMessageBox(mainWindow, dialogOptions);
-      userChoice = answer.response;
-    } catch (error) {
-      console.error('Error during installation process:', error);
-      return { type: 'error', message: 'An error occurred during the installation process' };
-    }
-
-    console.log('User response:', userChoice);
-    if (userChoice === 1) {
-      // User clicked "No"
-      this.cache[identifier] = {
-        action: 'INSTALL',
-        progress: { type: 'error', message: 'installation cancelled due to user consent' },
-        percentage: 0,
-        controller,
-      };
-      return { type: 'error', message: 'Installation cancelled due to user consent' };
-    }
-
-    // User clicked "Yes", proceed with installation
-    this.cache[identifier] = {
-      action: 'INSTALL',
-      progress: { type: 'info', message: 'installing plugin' },
-      percentage: 10,
-      controller,
-    };
-
-    addRunCmdConsent(pluginInfo);
-
-    PluginManager.installFromPluginPkg(
-      pluginInfo,
-      destinationFolder,
-      headlampVersion,
-      progress => {
-        updateCache(progress);
-      },
-      controller.signal
-    );
-
-    return { type: 'info', message: 'Installation started' };
-  }
-  /**
-   * Handles the update process.
-   *
-   * @method
-   * @name handleUpdate
-   * @private
-   */
-  private handleUpdate(eventData: Action, updateCache: (progress: ProgressResp) => void) {
-    const { identifier, pluginName, destinationFolder, headlampVersion } = eventData;
-    if (!pluginName) {
-      this.cache[identifier] = {
-        action: 'UPDATE',
-        progress: { type: 'error', message: 'Plugin Name is required' },
-      };
-      return;
-    }
-
-    const controller = new AbortController();
-    this.cache[identifier] = {
-      action: 'UPDATE',
-      percentage: 10,
-      progress: { type: 'info', message: 'updating plugin' },
-      controller,
-    };
-
-    ensureCertificates();
-    PluginManager.update(
-      pluginName,
-      destinationFolder,
-      headlampVersion,
-      progress => {
-        updateCache(progress);
-      },
-      controller.signal
-    );
-  }
-
-  /**
-   * Handles the uninstallation process.
-   *
-   * @method
-   * @name handleUninstall
-   * @private
-   */
-  private handleUninstall(eventData: Action, updateCache: (progress: ProgressResp) => void) {
-    const { identifier, pluginName, destinationFolder } = eventData;
-    if (!pluginName) {
-      this.cache[identifier] = {
-        action: 'UNINSTALL',
-        progress: { type: 'error', message: 'Plugin Name is required' },
-      };
-      return;
-    }
-
-    this.cache[identifier] = {
-      action: 'UNINSTALL',
-      progress: { type: 'info', message: 'uninstalling plugin' },
-    };
-
-    const installedPlugin = PluginManager.list(destinationFolder)?.find(
-      plugin => plugin.pluginName === pluginName
-    );
-    removeRunCmdConsent(pluginName, installedPlugin?.folderName);
-
-    PluginManager.uninstall(pluginName, destinationFolder, progress => {
-      updateCache(progress);
-    });
-  }
-
-  /**
-   * Handles the list event.
-   *
-   * Lists plugins from all three directories (shipped, user-installed, development)
-   * and returns a combined list with their locations.
-   *
-   * @method
-   * @name handleList
-   * @param {Electron.IpcMainEvent} event - The IPC Main Event.
-   * @param {Action} eventData - The event data.
-   * @private
-   */
-  private handleList(event: Electron.IpcMainEvent, eventData: Action) {
-    const { identifier, destinationFolder } = eventData;
-
-    // If a specific folder is requested, list only from that folder
-    if (destinationFolder) {
-      PluginManager.list(destinationFolder, progress => {
-        event.sender.send(
-          'plugin-manager',
-          JSON.stringify({ identifier: identifier, ...progress })
-        );
-      });
-      return;
-    }
-
-    // Otherwise, list from all three directories
-    try {
-      const allPlugins: any[] = [];
-
-      // List from shipped plugins (.plugins)
-      const shippedDir = path.join(__dirname, '.plugins');
-      try {
-        const shippedPlugins = PluginManager.list(shippedDir);
-        if (shippedPlugins) {
-          allPlugins.push(...shippedPlugins);
-        }
-      } catch (error: any) {
-        // Only ignore if directory doesn't exist, log other errors
-        if (error?.code !== 'ENOENT') {
-          console.error('Error listing shipped plugins:', error);
-        }
-      }
-
-      // List from user-installed plugins (user-plugins)
-      const userDir = defaultUserPluginsDir();
-      try {
-        const userPlugins = PluginManager.list(userDir);
-        if (userPlugins) {
-          allPlugins.push(...userPlugins);
-        }
-      } catch (error: any) {
-        // Only ignore if directory doesn't exist, log other errors
-        if (error?.code !== 'ENOENT') {
-          console.error('Error listing user plugins:', error);
-        }
-      }
-
-      // List from development plugins (plugins)
-      const devDir = defaultPluginsDir();
-      try {
-        const devPlugins = PluginManager.list(devDir);
-        if (devPlugins) {
-          allPlugins.push(...devPlugins);
-        }
-      } catch (error: any) {
-        // Only ignore if directory doesn't exist, log other errors
-        if (error?.code !== 'ENOENT') {
-          console.error('Error listing development plugins:', error);
-        }
-      }
-
-      // Send combined results
-      event.sender.send(
-        'plugin-manager',
-        JSON.stringify({
-          identifier: identifier,
-          type: 'success',
-          message: 'Plugins Listed',
-          data: allPlugins,
-        })
-      );
-    } catch (error) {
-      event.sender.send(
-        'plugin-manager',
-        JSON.stringify({
-          identifier: identifier,
-          type: 'error',
-          message: error instanceof Error ? error.message : String(error),
-        })
-      );
-    }
-  }
-
-  /**
-   * Handles the cancel event.
-   *
-   * @method
-   * @name handleCancel
-   * @param {Electron.IpcMainEvent} event - The IPC Main Event.
-   * @param {string} identifier - The identifier of the event to cancel.
-   * @private
-   */
-  private handleCancel(event: Electron.IpcMainEvent, identifier: string) {
-    const cacheEntry = this.cache[identifier];
-    if (cacheEntry?.controller) {
-      cacheEntry.controller.abort();
-      event.sender.send(
-        'plugin-manager',
-        JSON.stringify({ type: 'success', message: 'cancelled' })
-      );
-    }
-  }
-
-  /**
-   * Handles the get event.
-   *
-   * @method
-   * @name handleGet
-   * @param {Electron.IpcMainEvent} event - The IPC Main Event.
-   * @param {string} identifier - The identifier of the event to get.
-   * @private
-   */
-  private handleGet(event: Electron.IpcMainEvent, identifier: string) {
-    const cacheEntry = this.cache[identifier];
-    if (cacheEntry) {
-      event.sender.send(
-        'plugin-manager',
-        JSON.stringify({
-          identifier: identifier,
-          ...cacheEntry.progress,
-          percentage: cacheEntry.percentage,
-        })
-      );
-    } else {
-      event.sender.send(
-        'plugin-manager',
-        JSON.stringify({
-          type: 'error',
-          message: 'No such operation in progress',
-        })
-      );
-    }
-  }
-}
-
 let shellEnvironmentPromise: Promise<NodeJS.ProcessEnv> | null = null;
 
 /** Returns the cached login-shell changes merged with the current process environment. */
@@ -795,7 +398,14 @@ export async function getShellEnvironment(): Promise<NodeJS.ProcessEnv> {
         return {};
       });
   }
-  return { ...process.env, ...(await shellEnvironmentPromise) };
+  const resourcesDirectory = isDev
+    ? path.resolve(__dirname, '../resources')
+    : process.resourcesPath;
+  return applyCommandEnvironment(
+    { ...process.env, ...(await shellEnvironmentPromise) },
+    appBuildManifest,
+    resourcesDirectory
+  );
 }
 
 /**
@@ -868,7 +478,7 @@ async function startServer(
     `--listen-addr=${INTERNAL_BACKEND_HOST}`,
     `--port=${actualPort}`,
     '--app-name',
-    app.getName(),
+    productMetadata?.backendAppName ?? app.getName(),
   ];
   if (!!args.kubeconfig) {
     serverArgs = serverArgs.concat(['--kubeconfig', args.kubeconfig]);
@@ -887,10 +497,6 @@ async function startServer(
   if (!!proxyUrls && proxyUrls.length > 0) {
     serverArgs = serverArgs.concat(['--proxy-urls', proxyUrls.join(',')]);
   }
-  if (args.watchPluginsChanges !== undefined) {
-    serverArgs.push(`--watch-plugins-changes=${args.watchPluginsChanges}`);
-  }
-
   const bundledPlugins = path.join(process.resourcesPath, '.plugins');
 
   // Enable the Helm and dynamic cluster endpoints
@@ -918,6 +524,24 @@ async function startServer(
     // Directory doesn't exist or is not readable — ignore and continue.
   }
 
+  let extendedEnv;
+  try {
+    extendedEnv = await getShellEnv();
+  } catch (error) {
+    console.error('Failed to get shell environment, using default:', error);
+    extendedEnv = process.env;
+  }
+  const managedPolicy = await loadManagedPolicy({
+    userDataPath: app.getPath('userData'),
+    env: extendedEnv,
+    productName: productMetadata?.productName ?? app.getName(),
+    appId: readMacOSAppId(appBuildManifest),
+    backendExecutable: defaultServerFilePath,
+  });
+  if (managedPolicy.adminSettingsPath) {
+    serverArgs.push('--settings', managedPolicy.adminSettingsPath);
+  }
+
   serverArgs = serverArgs.concat([
     '--plugins-dir',
     defaultPluginsDir(),
@@ -928,23 +552,17 @@ async function startServer(
   ]);
 
   serverArgs = serverArgs.concat(flags);
-  console.log('arguments passed to backend server', serverArgs);
-
-  let extendedEnv;
-  try {
-    extendedEnv = await getShellEnv();
-  } catch (error) {
-    console.error('Failed to get shell environment, using default:', error);
-    extendedEnv = process.env;
-  }
-
-  const options = {
-    detached: true,
-    windowsHide: true,
-    env: withBackendMemoryDefaults(extendedEnv),
-  };
-
-  return spawn(serverFilePath, serverArgs, options);
+  const launch = spawnBackendWithManagedPolicy(
+    spawn,
+    serverFilePath,
+    serverArgs,
+    args as BackendPolicyCommandLine,
+    managedPolicy,
+    extendedEnv
+  );
+  console.log('arguments passed to backend server', launch.commandLine);
+  logPolicyDiagnostics(launch.diagnostics);
+  return launch.process;
 }
 
 /**
@@ -1286,6 +904,7 @@ function setMenu(appWindow: BrowserWindow | null, newAppMenu: AppMenu[] = []) {
   try {
     const menuTemplate: (MenuItemConstructorOptions | MenuItem)[] =
       menusToTemplate(appWindow, appMenu, loadFullMenu, {
+        startUrl,
         openExternal: url => shell.openExternal(url),
         openAboutDialog: () => appWindow?.webContents.send('open-about-dialog'),
         adjustZoom,
@@ -1711,7 +1330,6 @@ function startElectron() {
         preload: `${__dirname}/preload.js`,
       },
     });
-    protocolHandler.attachToWebContents(mainWindow.webContents);
     const privatePluginCapabilities = setupRunCmdHandlers(
       mainWindow,
       ipcMain,
@@ -1729,6 +1347,18 @@ function startElectron() {
       isDev ? path.join(__dirname, '..', 'resources') : process.resourcesPath,
       startUrl
     );
+    // Register after command capabilities (absent authorization denies every
+    // request) and before the protocol handler can become ready for this window.
+    setupGitHubOAuth({
+      mainWindow,
+      trustedStartUrl: startUrl,
+      protocolScheme,
+      config: appBuildManifest.githubOAuth,
+      isDev,
+      authorizeGitHubOAuth: privatePluginCapabilities?.authorizeGitHubOAuth,
+      isGitHubOAuthCapabilityLive: privatePluginCapabilities?.isGitHubOAuthCapabilityLive,
+    });
+    protocolHandler.attachToWebContents(mainWindow.webContents);
 
     applyZoom();
 
@@ -1738,12 +1368,15 @@ function startElectron() {
     setMenu(mainWindow, currentMenu);
 
     mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-      // allow all urls starting with app startUrl to open in electron
-      if (url.startsWith(startUrl)) {
+      // allow urls belonging to the app's own frontend to open in electron
+      if (isAppUrl(url, startUrl)) {
         return { action: 'allow' };
       }
-      // otherwise open url in a browser and prevent default
-      shell.openExternal(url);
+      // otherwise open url in a browser and prevent default, but only for
+      // safe schemes; renderer-supplied custom schemes never reach the OS.
+      if (isSafeExternalUrl(url)) {
+        shell.openExternal(url);
+      }
       return { action: 'deny' };
     });
 
@@ -1789,6 +1422,8 @@ function startElectron() {
 
     mainWindow.webContents.on('dom-ready', () => {
       const defaultMenu = getDefaultAppMenu();
+      loadFullMenu = false;
+      setMenu(mainWindow, defaultMenu);
       const currentMenu = JSON.parse(JSON.stringify(defaultMenu));
       mainWindow?.webContents.send('currentMenu', currentMenu);
     });
@@ -1804,6 +1439,7 @@ function startElectron() {
     });
 
     mainWindow.on('closed', () => {
+      cleanupGitHubOAuth();
       mainWindow = null;
     });
 
@@ -1831,12 +1467,14 @@ function startElectron() {
     to the default browser
     */
     mainWindow.webContents.on('will-navigate', (event, encodedUrl) => {
-      const url = decodeURI(encodedUrl);
-      if (url.startsWith(startUrl)) {
+      if (isAppUrl(encodedUrl, startUrl)) {
         return;
       }
       event.preventDefault();
-      shell.openExternal(url);
+      // Only safe schemes reach the OS shell opener.
+      if (isSafeExternalUrl(encodedUrl)) {
+        shell.openExternal(encodedUrl);
+      }
     });
 
     i18n.on('languageChanged', () => {
@@ -1934,7 +1572,11 @@ function startElectron() {
 
     setupSecureStorageHandlers(mainWindow, startUrl);
 
-    new PluginManagerEventListeners(mainWindow).setupEventHandlers();
+    new PluginManagerEventListeners(mainWindow, {
+      isAuthorizedEvent: event => isFromMainWindowFrame(event, mainWindow),
+      shippedDir: path.join(__dirname, '.plugins'),
+      ensureCertificatesFn: ensureCertificates,
+    }).setupEventHandlers();
 
     // Handle opening plugin folder in file explorer
     ipcMain.on(
@@ -1946,33 +1588,62 @@ function startElectron() {
         if (!isFromMainWindowFrame(event, mainWindow)) {
           return;
         }
-        let folderPath: string | null = null;
+
+        // The IPC payload comes from the renderer and isn't trusted.
+        if (!pluginInfo || typeof pluginInfo.folderName !== 'string') {
+          return;
+        }
+
+        let baseDir: string | null = null;
 
         if (pluginInfo.type === 'user') {
-          folderPath = path.join(defaultUserPluginsDir(), pluginInfo.folderName);
+          baseDir = defaultUserPluginsDir();
         } else if (pluginInfo.type === 'development') {
-          folderPath = path.join(defaultPluginsDir(), pluginInfo.folderName);
+          baseDir = defaultPluginsDir();
         } else if (pluginInfo.type === 'shipped') {
-          folderPath = path.join(process.resourcesPath, '.plugins', pluginInfo.folderName);
+          baseDir = path.join(process.resourcesPath, '.plugins');
         }
 
-        if (folderPath) {
-          shell.openPath(folderPath).catch((err: Error) => {
-            console.error('Failed to open plugin folder:', err);
-          });
+        if (!baseDir) {
+          return;
         }
+
+        const folderPath = path.join(baseDir, pluginInfo.folderName);
+
+        // pluginInfo.folderName comes from the renderer and isn't trusted, so
+        // make sure the resolved path still lives inside the expected plugin
+        // directory before revealing it. Without this, a folderName like
+        // "../../../../etc" resolves outside baseDir entirely, and the reveal
+        // would point a file manager window at an arbitrary location.
+        if (!isPathWithinDirectory(baseDir, folderPath)) {
+          console.error(`Refusing to open plugin folder outside of ${baseDir}: ${folderPath}`);
+          return;
+        }
+
+        // Staying inside the plugins directory is not enough: a folderName like
+        // "some-plugin/bin/tool.exe" resolves to a file in there, and revealing
+        // a file selects it inside its parent folder rather than opening the
+        // plugin's own. This channel reveals plugin folders, so refuse anything
+        // that is not an existing directory.
+        if (!isExistingDirectory(folderPath)) {
+          console.error(`Refusing to open plugin path that is not a directory: ${folderPath}`);
+          return;
+        }
+
+        // Reveal the plugin directory in the OS file manager without opening or launching it.
+        shell.showItemInFolder(folderPath);
       }
     );
 
     // Also add bundled plugin bin directories to PATH
     const bundledPlugins = path.join(process.resourcesPath, '.plugins');
-    const bundledPluginBinDirs = getPluginBinDirectories(bundledPlugins);
+    const bundledPluginBinDirs = getPluginBinDirectories(bundledPlugins, 'bundled');
     if (bundledPluginBinDirs.length > 0) {
       addToPath(bundledPluginBinDirs, 'bundled plugin');
     }
 
     // Add the installed plugins as well
-    const userPluginBinDirs = getPluginBinDirectories(defaultUserPluginsDir());
+    const userPluginBinDirs = getPluginBinDirectories(defaultUserPluginsDir(), 'user');
     if (userPluginBinDirs.length > 0) {
       addToPath(userPluginBinDirs, 'userPluginBinDirs plugin');
     }
@@ -2063,26 +1734,35 @@ function startElectron() {
     }
   });
 
-  app.once('before-quit', async () => {
-    isQuitting = true;
-    // Persist any zoom change still waiting on the debounced save.
-    flushZoomFactorSave();
-    cleanupHeadlampTray();
-    hasTray = false;
-    i18n.off('languageChanged');
-    if (mainWindow) {
-      mainWindow.removeAllListeners('close');
-    }
-
-    if (mcpClient) {
-      try {
-        await mcpClient.cleanup();
-        mcpClient = null;
-      } catch (err) {
-        console.error('Failed to clean up mcpClient:', err);
+  const beforeQuit = createBeforeQuitHandler(
+    async () => {
+      isQuitting = true;
+      // Persist any zoom change still waiting on the debounced save.
+      flushZoomFactorSave();
+      cleanupGitHubOAuth();
+      cleanupHeadlampTray();
+      hasTray = false;
+      i18n.off('languageChanged');
+      if (mainWindow) {
+        mainWindow.removeAllListeners('close');
       }
-    }
-  });
+
+      const cleanupMcp = async () => {
+        if (!mcpClient) {
+          return;
+        }
+        try {
+          await mcpClient.cleanup();
+          mcpClient = null;
+        } catch (err) {
+          console.error('Failed to clean up mcpClient:', err);
+        }
+      };
+      await Promise.all([killAllProxies(), cleanupMcp()]);
+    },
+    () => app.quit()
+  );
+  app.on('before-quit', beforeQuit);
 }
 
 if (!isRunningScript) {
@@ -2138,14 +1818,17 @@ function attachServerEventHandlers(startedServerProcess: ChildProcessWithoutNull
 }
 
 if (isHeadlessMode) {
-  startServer(['-html-static-dir', path.join(process.resourcesPath, './frontend')]).then(
-    serverProcess => {
+  startServer(['-html-static-dir', path.join(process.resourcesPath, './frontend')])
+    .then(serverProcess => {
       attachServerEventHandlers(serverProcess);
 
       // Give 1s for backend to start
       setTimeout(() => shell.openExternal(`http://localhost:${actualPort}`), 1000);
-    }
-  );
+    })
+    .catch(error => {
+      console.error('Failed to start headless server:', error);
+      app.exit(1);
+    });
 } else {
   if (!isRunningScript) {
     startElectron();

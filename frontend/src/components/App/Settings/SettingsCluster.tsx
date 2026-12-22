@@ -15,6 +15,7 @@
  */
 
 import { Icon, InlineIcon } from '@iconify/react';
+import Alert from '@mui/material/Alert';
 import Box from '@mui/material/Box';
 import Button from '@mui/material/Button';
 import Chip from '@mui/material/Chip';
@@ -28,42 +29,72 @@ import { useTranslation } from 'react-i18next';
 import { useDispatch } from 'react-redux';
 import { useHistory, useLocation } from 'react-router-dom';
 import { sanitizeCssColor } from '../../../helpers/clusterAppearance';
+import { loadClusterSettings } from '../../../helpers/clusterSettings';
+import { ClusterTags, getClusterTagIdentity, loadClusterTags } from '../../../helpers/clusterTags';
 import { isElectron } from '../../../helpers/isElectron';
+import { formatClusterPathParam } from '../../../lib/cluster';
 import { useCluster, useClustersConf } from '../../../lib/k8s';
 import { useAllowedNamespacesFromSelector } from '../../../lib/k8s/allowedNamespaces';
 import { deleteCluster } from '../../../lib/k8s/api/v1/clusterApi';
+import {
+  completeClusterConnectionPreparation,
+  getAcceptedStoredKubeconfig,
+  retainPreparedClusterConnection,
+} from '../../../lib/preparedClusterConnection';
 import { setConfig } from '../../../redux/configSlice';
 import { HeadlampEventType, useEventCallback } from '../../../redux/headlampEventSlice';
+import { useTypedSelector } from '../../../redux/hooks';
+import { enqueueConfigOperation } from '../../../stateless/configOperationQueue';
 import ConfirmButton from '../../common/ConfirmButton';
 import Empty from '../../common/EmptyContent';
 import Link from '../../common/Link';
 import Loader from '../../common/Loader';
 import NameValueTable from '../../common/NameValueTable';
+import { labelMapsEqual } from '../../common/Resource/CreateResourceForm/CreateResourceForm';
 import SectionBox from '../../common/SectionBox';
+import { useClusterPreOpen } from '../useClusterPreOpen';
 import { ClusterNameEditor } from './ClusterNameEditor';
 import ClusterSelector from './ClusterSelector';
+import { canSaveClusterTags, ClusterTagsEditor } from './ClusterTagsEditor';
 import ColorPicker from './ColorPicker';
 import IconPicker from './IconPicker';
 import NodeShellSettings from './NodeShellSettings';
 import PodDebugSettings from './PodDebugSettings';
 import { useClusterSettings } from './useClusterSettings';
+import { useClusterTagStorage } from './useClusterTagStorage';
 import { isValidNamespaceFormat } from './util';
 
 export default function SettingsCluster() {
   const clusterConf = useClustersConf();
+  const location = useLocation();
+  const clusterFromUrl = useMemo(
+    () => new URLSearchParams(location.search).get('c'),
+    [location.search]
+  );
   const clusters = Object.values(clusterConf || {})
     .map(cluster => cluster.name)
     .sort((a, b) => a.localeCompare(b));
   const { t } = useTranslation(['translation']);
-  const initialCluster = useCluster() || '';
-  const [cluster, setCluster] = React.useState(initialCluster);
+  const currentCluster = useCluster() || '';
+  const cluster = clusterFromUrl || currentCluster;
+  const statelessCluster = useTypedSelector(state => state.config.statelessClusters?.[cluster]);
+  const metadata = clusterConf?.[cluster]?.meta_data;
+  const canRename = !!statelessCluster || (metadata?.canRename ?? !!metadata?.origin?.kubeconfig);
 
   const [clusterSettings, setClusterSettings] = useClusterSettings(cluster);
+  const settingsCluster = React.useRef(cluster);
+  React.useLayoutEffect(() => {
+    settingsCluster.current = cluster;
+  }, [cluster]);
+  // useClusterSettings refreshes in a layout effect; never pair its old state with a new URL target.
+  const allowedNamespacesSelector =
+    (settingsCluster.current === cluster
+      ? clusterSettings.allowedNamespacesSelector
+      : loadClusterSettings(cluster).allowedNamespacesSelector) || '';
 
   const [newAllowedNamespace, setNewAllowedNamespace] = React.useState('');
-  const [namespacesSelectorInput, setNamespacesSelectorInput] = React.useState(
-    clusterSettings.allowedNamespacesSelector || ''
-  );
+  const [namespacesSelectorInput, setNamespacesSelectorInput] =
+    React.useState(allowedNamespacesSelector);
   const [colorPickerOpen, setColorPickerOpen] = React.useState(false);
   const [iconPickerOpen, setIconPickerOpen] = React.useState(false);
 
@@ -71,7 +102,6 @@ export default function SettingsCluster() {
 
   const history = useHistory();
   const dispatch = useDispatch();
-  const location = useLocation();
   const { enqueueSnackbar } = useSnackbar();
   const dispatchHeadlampEvent = useEventCallback(HeadlampEventType.CLUSTER_SETTINGS_VIEW);
 
@@ -84,9 +114,11 @@ export default function SettingsCluster() {
   }, [cluster]);
 
   const removeCluster = () => {
-    deleteCluster(cluster || '')
-      .then(config => {
-        dispatch(setConfig(config));
+    enqueueConfigOperation(async () => {
+      const config = await deleteCluster(cluster || '');
+      dispatch(setConfig(config));
+    })
+      .then(() => {
         history.push('/');
       })
       .catch((err: Error) => {
@@ -120,18 +152,9 @@ export default function SettingsCluster() {
     }));
   }
 
-  const clusterFromUrl = useMemo(
-    () => new URLSearchParams(location.search).get('c'),
-    [location.search]
-  );
-
   React.useLayoutEffect(() => {
-    if (clusterFromUrl && clusters.includes(clusterFromUrl)) {
-      setCluster(clusterFromUrl);
-    } else if (clusters.length > 0 && !clusterFromUrl) {
-      history.replace(`/settings/cluster?c=${clusters[0]}`);
-    } else {
-      setCluster('');
+    if (clusters.length > 0 && !clusterFromUrl) {
+      history.replace(`/settings/cluster?c=${encodeURIComponent(clusters[0])}`);
     }
   }, [clusters, history, clusterFromUrl]);
 
@@ -142,18 +165,73 @@ export default function SettingsCluster() {
   const [defaultNamespaceInput, setDefaultNamespaceInput] = React.useState(defaultNamespace);
   React.useEffect(() => {
     setDefaultNamespaceInput(defaultNamespace);
-  }, [defaultNamespace]);
+  }, [defaultNamespace, cluster]);
 
-  const allowedNamespacesSelector = clusterSettings.allowedNamespacesSelector || '';
   React.useEffect(() => {
     setNamespacesSelectorInput(allowedNamespacesSelector);
   }, [allowedNamespacesSelector, cluster]);
 
+  React.useEffect(() => {
+    setNewAllowedNamespace('');
+  }, [cluster]);
+  const savedTags = useMemo(
+    () => loadClusterTags(cluster, clusterInfo, { tags: clusterSettings.tags }),
+    [cluster, clusterInfo, clusterSettings.tags]
+  );
+  const tagStorage = useClusterTagStorage(cluster, clusterInfo);
+  const tagIdentity = getClusterTagIdentity(cluster, clusterInfo);
+  const [tagsDraft, setTagsDraft] = React.useState<ClusterTags>(savedTags);
+  const [tagRowsValid, setTagRowsValid] = React.useState(true);
+  // Remounts the editor, so discarding also drops rows that aren't part of the draft,
+  // such as rows without a key.
+  const [tagsEditorRevision, setTagsEditorRevision] = React.useState(0);
+  const previousSavedTags = React.useRef({ identity: tagIdentity, tags: savedTags });
+  React.useEffect(() => {
+    if (
+      previousSavedTags.current.identity !== tagIdentity ||
+      !labelMapsEqual(previousSavedTags.current.tags, savedTags)
+    ) {
+      setTagsDraft(savedTags);
+      setTagsEditorRevision(revision => revision + 1);
+    }
+    previousSavedTags.current = { identity: tagIdentity, tags: savedTags };
+  }, [savedTags, tagIdentity]);
+
   // Resolve the configured selector (via Namespace.useList) and keep the cache in
   // sync. The resolution is keyed on the persisted selector, so it re-runs after
   // applyNamespacesSelector persists a new value.
-  const namespacesSelectorResolution = useAllowedNamespacesFromSelector(
+  const namespacePreparationTarget =
+    cluster && (!clusterConf?.[cluster] || allowedNamespacesSelector.trim()) ? cluster : null;
+  const namespacePreOpen = useClusterPreOpen(
+    namespacePreparationTarget ? [namespacePreparationTarget] : []
+  );
+  const namespaceReady = !namespacePreOpen.enabled || namespacePreOpen.isSuccess;
+  const statelessClusters = useTypedSelector(state => state.config.statelessClusters);
+  const storedConfigRevision = useTypedSelector(state => state.config.statelessConfigRevision ?? 0);
+  const storedSnapshotRevision = useTypedSelector(
+    state => state.config.statelessConfigSnapshotRevision ?? 0
+  );
+  React.useLayoutEffect(() => {
+    if (!namespacePreparationTarget || !namespaceReady) return;
+    if (!namespacePreOpen.enabled && Object.hasOwn(statelessClusters ?? {}, cluster)) {
+      const kubeconfig = getAcceptedStoredKubeconfig(cluster, storedConfigRevision);
+      if (kubeconfig === undefined) return;
+      completeClusterConnectionPreparation(cluster, { stored: true, kubeconfig });
+    } else if (!namespacePreOpen.enabled) {
+      completeClusterConnectionPreparation(cluster, { stored: false, kubeconfig: null });
+    }
+    return retainPreparedClusterConnection(namespacePreparationTarget);
+  }, [
     cluster,
+    namespacePreparationTarget,
+    namespacePreOpen.enabled,
+    namespaceReady,
+    statelessClusters,
+    storedConfigRevision,
+    storedSnapshotRevision,
+  ]);
+  const namespacesSelectorResolution = useAllowedNamespacesFromSelector(
+    namespaceReady ? cluster : '',
     allowedNamespacesSelector
   );
   const namespacesSelectorError = namespacesSelectorResolution.error
@@ -167,6 +245,26 @@ export default function SettingsCluster() {
     !!allowedNamespacesSelector &&
     namespacesSelectorResolution.isSuccess &&
     namespacesSelectorResolution.namespaces.length === 0;
+  const preparationStatus = !namespaceReady ? (
+    namespacePreOpen.isError ? (
+      <Alert
+        severity="error"
+        action={
+          <Button onClick={() => namespacePreOpen.retry()} color="inherit">
+            {t('translation|Retry')}
+          </Button>
+        }
+      >
+        {namespacePreOpen.error instanceof Error
+          ? namespacePreOpen.error.message
+          : String(namespacePreOpen.error)}
+      </Alert>
+    ) : (
+      <Typography role="status" aria-live="polite">
+        {namespacePreOpen.message || t('translation|Preparing cluster…')}
+      </Typography>
+    )
+  ) : null;
 
   function applyNamespacesSelector(selector: string) {
     const trimmedSelector = selector.trim();
@@ -184,6 +282,9 @@ export default function SettingsCluster() {
   }
 
   function storeNewAllowedNamespace(namespace: string) {
+    if (!namespace || !isValidNamespaceFormat(namespace)) {
+      return;
+    }
     setNewAllowedNamespace('');
     setClusterSettings(settings => {
       const newSettings = { ...settings };
@@ -206,6 +307,15 @@ export default function SettingsCluster() {
     return <Loader title={t('Loading')} />;
   }
 
+  if (!clusterConf?.[cluster] && !namespaceReady) {
+    return (
+      <SectionBox title={t('translation|Cluster Settings')} backLink>
+        {preparationStatus}
+        <ClusterSelector currentCluster="" clusters={clusters} />
+      </SectionBox>
+    );
+  }
+
   if (clusters.length === 0) {
     return (
       <>
@@ -217,7 +327,7 @@ export default function SettingsCluster() {
     );
   }
 
-  if (!cluster) {
+  if (!clusterConf?.[cluster]) {
     return (
       <>
         <SectionBox title={t('translation|Cluster Settings')} backLink>
@@ -233,7 +343,7 @@ export default function SettingsCluster() {
               }
             )}
           </Typography>
-          <ClusterSelector currentCluster={cluster} clusters={clusters} />
+          <ClusterSelector currentCluster="" clusters={clusters} />
         </SectionBox>
       </>
     );
@@ -243,6 +353,7 @@ export default function SettingsCluster() {
   const allowedNamespaceLabelID = 'allowed-namespace-label';
   const allowedNamespacesSelectorLabelID = 'allowed-namespaces-selector-label';
   const appearanceLabelID = 'cluster-appearance-label';
+  const tagsLabelID = 'cluster-tags-label';
   const accentColorLabelID = 'accent-color-label';
   const clusterIconLabelID = 'cluster-icon-label';
   const colorButtonID = 'color-picker-button';
@@ -255,13 +366,13 @@ export default function SettingsCluster() {
           <ClusterSelector clusters={clusters} currentCluster={cluster} />
           <Link
             routeName="cluster"
-            params={{ cluster: cluster }}
+            params={{ clusterPathParam: formatClusterPathParam([cluster]) }}
             tooltip={t('translation|Go to cluster')}
           >
             {t('translation|Go to cluster')}
           </Link>
         </Box>
-        {isElectron() && (
+        {isElectron() && canRename && (
           <ClusterNameEditor
             cluster={cluster}
             clusterConf={clusterConf}
@@ -366,6 +477,58 @@ export default function SettingsCluster() {
                 </Box>
               ),
             },
+            {
+              name: (
+                <Box>
+                  <Typography id={tagsLabelID}>{t('translation|Tags')}</Typography>
+                  <Typography variant="body2" color="textSecondary">
+                    {tagStorage.helpText}
+                  </Typography>
+                </Box>
+              ),
+              value: (
+                <Box role="group" aria-labelledby={tagsLabelID} sx={{ minWidth: 280 }}>
+                  <ClusterTagsEditor
+                    key={`${cluster}-${tagsEditorRevision}`}
+                    value={tagsDraft}
+                    onChange={setTagsDraft}
+                    onValidityChange={setTagRowsValid}
+                    disabled={tagStorage.saving}
+                  />
+                  {tagStorage.error && <Alert severity="error">{tagStorage.error}</Alert>}
+                  <Box display="flex" gap={1} sx={{ mt: 1 }}>
+                    <Button
+                      variant="contained"
+                      size="small"
+                      disabled={
+                        tagStorage.saving ||
+                        !tagRowsValid ||
+                        !canSaveClusterTags(savedTags, tagsDraft)
+                      }
+                      onClick={async () => {
+                        await tagStorage.save(tagsDraft);
+                      }}
+                    >
+                      {t('translation|Save tags')}
+                    </Button>
+                    <Button
+                      variant="outlined"
+                      size="small"
+                      color="secondary"
+                      disabled={
+                        tagStorage.saving || (tagRowsValid && labelMapsEqual(savedTags, tagsDraft))
+                      }
+                      onClick={() => {
+                        setTagsDraft(savedTags);
+                        setTagsEditorRevision(revision => revision + 1);
+                      }}
+                    >
+                      {t('translation|Discard changes')}
+                    </Button>
+                  </Box>
+                </Box>
+              ),
+            },
           ]}
         />
         <NameValueTable
@@ -376,7 +539,7 @@ export default function SettingsCluster() {
               value: (
                 <TextField
                   onChange={event => {
-                    const value = event.target.value.replace(' ', '');
+                    const value = event.target.value.replace(/\s/g, '');
                     setDefaultNamespaceInput(value);
                     if (isValidNamespaceFormat(value) || value === '') {
                       setClusterSettings(s => ({ ...s, defaultNamespace: value }));
@@ -414,7 +577,7 @@ export default function SettingsCluster() {
                   <TextField
                     onChange={event => {
                       let value = event.target.value;
-                      value = value.replace(' ', '');
+                      value = value.replace(/\s/g, '');
                       setNewAllowedNamespace(value);
                     }}
                     placeholder={t('glossary|Namespace')}
@@ -442,7 +605,7 @@ export default function SettingsCluster() {
                           onClick={() => {
                             storeNewAllowedNamespace(newAllowedNamespace);
                           }}
-                          disabled={!newAllowedNamespace}
+                          disabled={!newAllowedNamespace || !isValidNewAllowedNamespace}
                           size="medium"
                           aria-label={t('translation|Add namespace')}
                         >
@@ -451,7 +614,10 @@ export default function SettingsCluster() {
                       ),
                       onKeyDown: event => {
                         if (event.key === 'Enter') {
-                          storeNewAllowedNamespace(newAllowedNamespace);
+                          event.preventDefault();
+                          if (newAllowedNamespace && isValidNewAllowedNamespace) {
+                            storeNewAllowedNamespace(newAllowedNamespace);
+                          }
                         }
                       },
                       autoComplete: 'off',
@@ -497,6 +663,7 @@ export default function SettingsCluster() {
               ),
               value: (
                 <>
+                  {preparationStatus}
                   <TextField
                     onChange={event => {
                       setNamespacesSelectorInput(event.target.value);
