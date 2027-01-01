@@ -18,6 +18,7 @@ import { countBy } from 'lodash';
 import { ApiResource } from '../../lib/k8s/api/v2/ApiResource';
 import { KubeObject } from '../../lib/k8s/KubeObject';
 import Namespace from '../../lib/k8s/namespace';
+import { useTypedSelector } from '../../redux/hooks';
 import { getStatus, KubeObjectStatus } from '../resourceMap/nodes/KubeObjectStatus';
 
 export const PROJECT_ID_LABEL = 'headlamp.dev/project-id';
@@ -217,8 +218,42 @@ export const toKubernetesName = (name: string): string => {
     .replace(/[^a-z0-9-]/g, '-') // Replace other non-alphanumeric chars with dashes
     .replace(/-+/g, '-') // Replace multiple dashes with single dash
     .replace(/^-+|-+$/g, '') // Remove leading/trailing dashes
-    .substring(0, 63); // Ensure max 63 characters for DNS-1123 compliance
+    .substring(0, 63) // Ensure max 63 characters for DNS-1123 compliance
+    .replace(/-+$/, ''); // Truncating can leave a trailing dash
 
   // Validate using existing Kubernetes validation
   return Namespace.isValidNamespaceFormat(converted) ? converted : '';
 };
+
+/**
+ * Whether the browser-stored clusters could not be loaded, so projects may have namespaces in
+ * clusters that are not known yet. Checks that need every member of a project (duplicate
+ * project IDs, deleting a project) cannot be trusted until they load.
+ *
+ * @returns True while the browser-stored clusters are unavailable.
+ */
+export function useStatelessClustersUnavailable(): boolean {
+  const config = useTypedSelector(state => state.config);
+  return config?.isDynamicClusterEnabled === true && config?.statelessClustersUnavailable === true;
+}
+
+/**
+ * Whether a namespace list shows every project label in scope: `pending` until every request
+ * has data, `failed` once any request failed or a namespace could not be read. A project name
+ * can only be checked for duplicates when the lookup is `complete`, as a namespace missing from
+ * the list may already carry it.
+ *
+ * @param list - The result of `Namespace.useList`.
+ * @returns The state of the lookup.
+ */
+export function getNamespaceLookupState(list: {
+  hasCompleteSnapshot?: boolean;
+  isError?: boolean;
+  errors?: unknown[] | null;
+  isPartial?: boolean;
+}): 'pending' | 'failed' | 'complete' {
+  if (list.isError || (list.errors?.length ?? 0) > 0 || list.isPartial) {
+    return 'failed';
+  }
+  return list.hasCompleteSnapshot ? 'complete' : 'pending';
+}

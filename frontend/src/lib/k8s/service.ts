@@ -124,9 +124,11 @@ class Service extends KubeObject<KubeService> {
     const addresses = _.uniq(
       (
         this.status?.loadBalancer?.ingress?.map(
-          (ingress: KubeLoadBalancerIngress) => ingress.hostname || ingress.ip
+          (ingress: KubeLoadBalancerIngress) => ingress.ip || ingress.hostname
         ) || []
-      ).concat(this.spec?.externalIPs || [])
+      )
+        .concat(this.spec?.externalIPs || [])
+        .filter((addr): addr is string => Boolean(addr))
     );
 
     if (addresses.length === 0 && this.spec?.type === 'LoadBalancer') {

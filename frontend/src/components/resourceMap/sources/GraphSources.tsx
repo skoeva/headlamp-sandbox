@@ -183,14 +183,33 @@ const SourceLoader = memo(
   }
 );
 
-export default function useThrottledMemo<T>(factory: () => T, deps: any[], throttleMs: number): T {
+/**
+ * Computes a value from `deps` and updates it at most once per `throttleMs`.
+ *
+ * @param factory - Computes the value.
+ * @param deps - The value is computed again when any of these change.
+ * @param throttleMs - Minimum time between updates.
+ * @param shouldSkipWait - Whether to replace the current value with the next one right away,
+ * for a result that the user is waiting for.
+ * @returns The latest value, up to `throttleMs` late.
+ */
+export default function useThrottledMemo<T>(
+  factory: () => T,
+  deps: any[],
+  throttleMs: number,
+  shouldSkipWait: (current: T, next: T) => boolean = () => false
+): T {
   const [state, setState] = useState(factory);
 
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const debouncedSetState = useCallback(throttle(setState, throttleMs), []);
 
   useEffect(() => {
-    debouncedSetState(factory());
+    const next = factory();
+    debouncedSetState(next);
+    if (shouldSkipWait(state, next)) {
+      debouncedSetState.flush();
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, deps);
 
@@ -387,9 +406,10 @@ export function GraphSourceManager({ sources, children, relations }: GraphSource
         });
       });
 
+      // Only the sources that still exist count: a group can disappear while its sources are
+      // selected and loading, such as Devices once no selected cluster serves its API.
       const isLoading =
-        sourceData.size === 0 ||
-        selectedSources?.values()?.some?.(source => sourceData.get(source) === null);
+        sourceData.size === 0 || selectedSourceIds.some(id => sourceData.get(id) === null);
 
       return {
         nodes,
@@ -402,7 +422,11 @@ export function GraphSourceManager({ sources, children, relations }: GraphSource
       };
     },
     [sources, selectedSources, sourceData, setSelectedSources, relations],
-    1000
+    1000,
+    // The throttle is for live updates. Show right away that sources are loading, and the
+    // graph once the last one is done. Without the former, a reload that is over before the
+    // next update would look like a live update.
+    (current, next) => current.isLoading !== next.isLoading
   );
 
   return (

@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-import { fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { TestContext } from '../../test';
 import CronJobDetails from './Details';
@@ -110,6 +110,7 @@ function makeCronJob(cluster = OWNER_CLUSTER) {
     cluster,
     getName: () => jsonData.metadata.name,
     getNamespace: () => jsonData.metadata.namespace,
+    patch: vi.fn().mockResolvedValue({}),
   };
 }
 
@@ -259,5 +260,57 @@ describe('CronJobDetails: Spawn Job', () => {
 
     expect(mockApply).toHaveBeenCalledTimes(1);
     expect(mockApply.mock.calls[0][0].metadata.name).toBe('nightly.report-2');
+  });
+
+  it('spawns the Job when pressing Enter with a valid name', async () => {
+    openSpawnDialogWithName('nightly.report-2');
+    const input = screen.getByLabelText('translation|Job Name');
+
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(capturedAction.current).not.toBeNull();
+    await capturedAction.current!();
+
+    expect(mockApply).toHaveBeenCalledTimes(1);
+    expect(mockApply.mock.calls[0][0].metadata.name).toBe('nightly.report-2');
+  });
+
+  it('does not spawn the Job when pressing Enter with an invalid name', () => {
+    openSpawnDialogWithName('Nightly Report');
+    const input = screen.getByLabelText('translation|Job Name');
+
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(capturedAction.current).toBeNull();
+    expect(mockApply).not.toHaveBeenCalled();
+  });
+});
+
+describe('CronJobDetails: Suspend / Resume', () => {
+  beforeEach(() => {
+    capturedAction.current = null;
+    authVisibleProps.length = 0;
+    mockUseGet.mockClear();
+  });
+
+  it('checks patch RBAC permission on the CronJob and patches spec.suspend', async () => {
+    const cronJob = makeCronJob();
+    mockUseGet.mockReturnValue([cronJob, null]);
+
+    render(
+      <TestContext>
+        <CronJobDetails name="test-cronjob" namespace="default" cluster={OWNER_CLUSTER} />
+      </TestContext>
+    );
+
+    const suspendAuth = authVisibleProps.find(p => p.item === cronJob);
+    expect(suspendAuth).toBeDefined();
+    expect(suspendAuth?.authVerb).toBe('patch');
+
+    fireEvent.click(screen.getByLabelText('translation|Suspend'));
+    expect(capturedAction.current).not.toBeNull();
+    await act(async () => {
+      await capturedAction.current!();
+    });
+
+    expect(cronJob.patch).toHaveBeenCalledWith({ spec: { suspend: true } });
   });
 });

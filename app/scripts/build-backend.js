@@ -1,3 +1,19 @@
+/*
+ * Copyright 2025 The Kubernetes Authors
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
 'use strict';
 
 const { execSync } = require('child_process');
@@ -34,13 +50,8 @@ function mapElectronArchToGoArch(electronArch) {
 
 exports.mapElectronArchToGoArch = mapElectronArchToGoArch;
 
-exports.default = async context => {
-  const startedAt = Date.now();
-  console.log(
-    `[build-timing] Electron backend hook started at ${new Date(startedAt).toISOString()}`
-  );
+function backendBuildEnvironment(context) {
   const arch = mapElectronArchToGoArch(context.arch);
-
   let osName = '';
   let goos = '';
   if (context.platform.name === 'windows') {
@@ -52,13 +63,24 @@ exports.default = async context => {
     goos = 'linux';
   }
 
+  return {
+    ...process.env,
+    GOARCH: arch,
+    GOOS: goos,
+    OS: osName,
+    ...(goos === 'darwin' ? { CGO_ENABLED: '1' } : {}),
+  };
+}
+
+exports.backendBuildEnvironment = backendBuildEnvironment;
+
+exports.default = async context => {
+  const startedAt = Date.now();
+  console.log(
+    `[build-timing] Electron backend hook started at ${new Date(startedAt).toISOString()}`
+  );
   execSync('make backend', {
-    env: {
-      ...process.env, // needed otherwise important vars like PATH and GOROOT are not set
-      GOARCH: arch,
-      GOOS: goos,
-      OS: osName,
-    },
+    env: backendBuildEnvironment(context),
     cwd: '..',
   });
   console.log(

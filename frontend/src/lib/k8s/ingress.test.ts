@@ -94,6 +94,8 @@ describe('Ingress class', () => {
       expect(base.spec.rules).toHaveLength(1);
       expect(base.spec.rules![0].host).toBe('');
       expect(base.spec.rules![0].http?.paths).toHaveLength(1);
+      expect(base.spec.rules![0].http!.paths[0].path).toBe('/');
+      expect((base.spec.rules![0].http!.paths[0] as { pathType?: string }).pathType).toBe('Prefix');
       const defaultBackend = base.spec.rules![0].http!.paths[0].backend as IngressBackend;
       expect(defaultBackend.service!.name).toBe('');
       expect(defaultBackend.service!.port!.number).toBe(80);
@@ -116,7 +118,7 @@ describe('Ingress class', () => {
       expect(addresses).toBe('example.elb.amazonaws.com, 203.0.113.1');
     });
 
-    it('prefers hostname over ip for the same ingress entry', () => {
+    it('prefers ip over hostname for the same ingress entry, like kubectl', () => {
       const data = JSON.parse(JSON.stringify(mockIngressData));
       data.status = {
         loadBalancer: {
@@ -124,7 +126,7 @@ describe('Ingress class', () => {
         },
       };
       const ingress = new Ingress(data);
-      expect(ingress.getAddresses()).toBe('example.com');
+      expect(ingress.getAddresses()).toBe('192.0.2.1');
     });
 
     it('returns empty string when no load balancer ingress', () => {

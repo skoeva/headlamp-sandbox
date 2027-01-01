@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+import type { ConnectionPresentation } from '../../helpers/clusterPresentation';
 import { getCombinedAllowedNamespaces } from '../../helpers/clusterSettings';
 import { getCluster } from '../cluster';
 import { KubeMetadata } from './KubeMetadata';
@@ -55,13 +56,43 @@ export function getAllowedNamespaces(cluster: string | null = getCluster()): str
   return getCombinedAllowedNamespaces(cluster);
 }
 
+/** The Kubernetes resource and source entry used to discover a Headlamp cluster. */
+export interface ClusterDiscoveryOrigin {
+  /** Headlamp name of the management cluster, or an empty string if its connection cannot be resolved. */
+  cluster: string;
+  resource: {
+    apiVersion: string;
+    /** The Kubernetes API resource name, for example `clusterprofiles`. */
+    plural: string;
+    namespace: string;
+    name: string;
+    uid: string;
+  };
+  /** Identifies the entry within the source resource, such as a ClusterProfile access provider. */
+  entryKey: string;
+}
+
 export interface Cluster {
+  /** Connection key used for routes, authentication and persisted settings. */
   name: string;
+  /** Metadata the backend sends with the connection, such as its source and origin. */
+  meta_data?: {
+    /** Human-readable name and fields to show for the connection. */
+    presentation?: ConnectionPresentation;
+    /** The resource a discovered connection was created from, and the connection to its cluster. */
+    discoveryOrigin?: ClusterDiscoveryOrigin;
+    [key: string]: any;
+  };
   useToken?: boolean;
   /**
    * Either 'oidc' or ''. '' means unknown.
    */
   auth_type: string;
+  /**
+   * Whether requests to this cluster are authenticated with the backend's own service
+   * account token, in which case a user-supplied token is never applied.
+   */
+  uses_service_account_token?: boolean;
   [propName: string]: any;
 }
 
@@ -154,17 +185,9 @@ export type KubeObjectIface = any;
 
 export type Time = number | string | null;
 
-// @todo: There are different Condition types, including PodCondition, NodeCondition, etc.
-// We should have appropriate types for each of them, because they can be slightly different.
-// eg. DaemonSetCondition does not have lastProbeTime.
-// https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.27/#podcondition-v1-core
-// https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.27/#nodecondition-v1-core
-
-export interface KubeCondition {
-  /** Last time we probed the condition. */
-  lastProbeTime: Time;
+/** Fields shared by Kubernetes resource conditions. */
+export interface BaseCondition {
   lastTransitionTime?: Time;
-  lastUpdateTime?: Time;
   message?: string;
   /** Unique, one-word, CamelCase reason for the condition's last transition. */
   reason?: string;
@@ -172,6 +195,28 @@ export interface KubeCondition {
   status: string;
   type: string;
 }
+
+export interface PodCondition extends BaseCondition {
+  lastProbeTime: Time;
+}
+
+export interface NodeCondition extends BaseCondition {
+  lastHeartbeatTime: string;
+}
+
+/** Conditions on workloads that report when their state was last updated. */
+export interface WorkloadCondition extends BaseCondition {
+  lastUpdateTime?: Time;
+}
+
+// @todo: Migrate condition-bearing models for Gateway, Namespace, Service, PodGroup, Deployment,
+// DaemonSet, StatefulSet, and Job away from the generic KubeCondition union as they need precise types.
+/** A pod, node, or workload condition with resource-specific timestamp fields preserved. */
+export type KubeCondition = (PodCondition | NodeCondition | WorkloadCondition) & {
+  lastProbeTime?: Time;
+  lastUpdateTime?: Time;
+  lastHeartbeatTime?: string;
+};
 
 /**
  *
@@ -202,6 +247,43 @@ export interface KubeContainer {
    * @see {@link https://kubernetes.io/docs/tasks/inject-data-application/define-command-argument-container/#running-a-command-in-a-shell | more information}
    */
   command?: string[];
+
+  /** Container lifecycle options, when explicitly configured. */
+  lifecycle?: {
+    preStop?: Record<string, unknown>;
+    postStart?: Record<string, unknown>;
+    /** Signal sent when stopping the container, overriding the image's stop signal. */
+    stopSignal?: string;
+  };
+  /** Security options explicitly set on this container. */
+  securityContext?: {
+    /** Cgroup filesystem access requested for v1.38 CgroupOptions. */
+    cgroupOptions?: {
+      /** The cgroup filesystem mount mode, such as `ReadOnly` or `ReadWrite`. */
+      mountMode?: string;
+    };
+    /** Seccomp profile selected for the container. */
+    seccompProfile?: {
+      /** Profile kind, including the v1.38 `OCI` value. */
+      type: string;
+      /** Node-local profile path for the `Localhost` type. */
+      localhostProfile?: string;
+      /** OCI artifact and optional merge base for the `OCI` type. */
+      oci?: {
+        /** Digest-pinned OCI artifact reference. */
+        ref: string;
+        /** Profile intersected with the pulled profile. */
+        baseProfile?: {
+          /** Base profile kind. */
+          type: string;
+          /** Node-local base profile path for the `Localhost` type. */
+          localhostProfile?: string;
+        };
+      };
+    };
+    /** Preserve unrelated security fields from the Kubernetes API. */
+    [key: string]: unknown;
+  };
 
   /** List of environment variables to set in the container. Cannot be updated. */
   env?: {
@@ -299,8 +381,6 @@ export interface KubeContainer {
    * @see {@link https://kubernetes.io/docs/concepts/containers/images#updating-images | more info}
    */
   imagePullPolicy: string;
-
-  // @todo: Add lifecycle field.
 
   /**
    * Periodic probe of container liveness. Container will be restarted if the probe fails.
@@ -417,9 +497,13 @@ export interface KubeContainer {
    */
   restartPolicy?: string;
 
-  // @todo:
-  // securityContext SecurityContext	SecurityContext defines the security options the container should be run with. If set, the fields of SecurityContext override the equivalent fields of PodSecurityContext. More info: https://kubernetes.io/docs/tasks/configure-pod-container/security-context/
-  // startupProbe Probe	StartupProbe indicates that the Pod has successfully initialized. If specified, no other probes are executed until this completes successfully. If this probe fails, the Pod will be restarted, just as if the livenessProbe failed. This can be used to provide different probe parameters at the beginning of a Pod's lifecycle, when it might take a long time to load data or warm a cache, than during steady-state operation. This cannot be updated. More info: https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle#container-probes
+  /**
+   * Periodic probe of container startup. If specified, no other probes run until it succeeds.
+   * If it fails, the container restarts, as with a failed liveness probe.
+   *
+   * @see {@link https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle#container-probes | more info}
+   */
+  startupProbe?: KubeContainerProbe;
 
   /**
    * Path at which the file to which the container's termination message will be written is mounted
@@ -569,6 +653,30 @@ export interface ContainerState {
   };
 }
 
+/** The health of one device or resource allocated to a container. */
+export interface ResourceHealth {
+  /**
+   * For DRA devices: the device's first CDI device ID, or `<driver>/<pool>/<device>` when
+   * the driver gives none.
+   */
+  resourceID: string;
+  /** Unknown when the kubelet cannot tell, for example after the driver stopped. */
+  health?: 'Healthy' | 'Unhealthy' | 'Unknown';
+  /** The reason the driver gave, such as an ECC error count. */
+  message?: string;
+}
+
+/** The health of the devices behind one resource or claim of a container. */
+export interface ResourceStatus {
+  /**
+   * For DRA devices: `claim:<name>` or `claim:<name>/<request>`, where the name is the one
+   * the Pod spec gives the claim.
+   */
+  name: string;
+  /** One entry per device. */
+  resources?: ResourceHealth[];
+}
+
 export interface KubeContainerStatus {
   containerID?: string;
   image: string;
@@ -579,4 +687,6 @@ export interface KubeContainerStatus {
   lastState: Partial<ContainerState>;
   state: Partial<ContainerState>;
   started?: boolean;
+  /** The health that device plugins and DRA drivers report for the container's devices. */
+  allocatedResourcesStatus?: ResourceStatus[];
 }

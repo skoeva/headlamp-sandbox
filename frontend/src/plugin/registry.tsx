@@ -69,15 +69,23 @@ import {
 import {
   addAddClusterProvider,
   addClusterStatus,
+  addDeleteHandler,
   addDialog,
   addMenuItem,
+  BUILT_IN_DELETE_DIALOG,
+  ClusterDeleteHandler,
   ClusterEmptyStateComponent,
+  ClusterPreOpenHook,
+  clusterPreOpenHooksChanged,
   ClusterProviderInfo,
   ClusterStatusComponent,
   DialogComponent,
+  isPluginDeleteDialog,
   MenuItemComponent,
   setClusterEmptyState,
 } from '../redux/clusterProviderSlice';
+import { registerClusterPreOpenHook } from './clusterPreOpen';
+export type { ClusterPreOpenContext, ClusterPreOpenHook } from '../redux/clusterProviderSlice';
 import {
   addEventCallback,
   ClusterSettingsViewLoadedEvent,
@@ -183,6 +191,7 @@ export type {
 };
 
 export type { ApiResource } from '../lib/k8s/api/v2/ApiResource';
+export type { ClusterDeleteHandler } from '../redux/clusterProviderSlice';
 export const DefaultHeadlampEvents = HeadlampEventType;
 export const DetailsViewDefaultHeaderActions = DefaultHeaderAction;
 export type { AppBarActionProcessorType };
@@ -600,6 +609,7 @@ export function registerAppBarAction(
 ) {
   if (isProcessor(headerAction)) {
     store.dispatch(setAppBarActionsProcessor(headerAction as AppBarActionsProcessor));
+    return;
   }
   store.dispatch(setAppBarAction(headerAction as AppBarAction));
 }
@@ -829,6 +839,15 @@ export function registerPluginSettings(
   component: PluginSettingsComponentType,
   displaySaveButton: boolean = false
 ) {
+  const matches = store.getState().plugins.pluginSettings.filter(plugin => plugin.name === name);
+  const plugin =
+    matches.find(item => item.isLoaded === true) ?? (matches.length === 1 ? matches[0] : undefined);
+  if (plugin && plugin.headlamp?.settingsSchema === undefined) {
+    console.warn(
+      `Plugin "${name}" registers settings without headlamp.settingsSchema in package.json. ` +
+        'The custom settings UI remains supported, but Headlamp cannot automatically validate or document these settings.'
+    );
+  }
   store.dispatch(setPluginSettingsComponent({ name, component, displaySaveButton }));
 }
 
@@ -950,8 +969,21 @@ export function registerClusterProviderMenuItem(item: MenuItemComponent) {
 /**
  * Register a new cluster status component.
  *
- * @param item - The component to add to the cluster status.
- * Item is a function/component and its props are cluster and error.
+ * Registered callbacks are tried in registration order for each cluster row;
+ * the first one that returns a React element is shown. Return `null` to let
+ * the next registered callback (and finally Headlamp's default status) handle
+ * the cluster. Each callback is called as a plain function inside its own
+ * component, so it may use hooks. It must be a function: a class component,
+ * `React.memo` or `defaultProps` will not work.
+ *
+ * Each callback also gets `defaultStatus`: what the cell would show if it
+ * returned `null`. That is the status from the next callback that handles
+ * the cluster, or Headlamp's own status (with its Connect action) if no later
+ * callback does. Render it to add to the status instead of replacing it. The
+ * Status column still sorts and filters by Headlamp's own status value, not
+ * by what a callback renders.
+ *
+ * @param item - The component to register. Receives `{ cluster, error, defaultStatus }` props.
  *
  * @example
  * ```tsx
@@ -962,6 +994,22 @@ export function registerClusterProviderMenuItem(item: MenuItemComponent) {
  *     return null;
  *   }
  *   return <ClusterStatus cluster={cluster} error={error} />;
+ * });
+ * ```
+ *
+ * @example
+ * ```tsx
+ * // Add a marker in front of the status Headlamp would show.
+ * registerClusterStatus(({ cluster, defaultStatus }) => {
+ *   if (!isPrivate(cluster)) {
+ *     return null;
+ *   }
+ *   return (
+ *     <Box display="flex" alignItems="center" gap={0.5}>
+ *       <Icon icon="mdi:lock" aria-label="Private cluster" />
+ *       {defaultStatus}
+ *     </Box>
+ *   );
  * });
  * ```
  */
@@ -1043,6 +1091,53 @@ export function registerClusterProviderDialog(item: DialogComponent) {
 }
 
 /**
+ * Route Delete in the Home page's cluster action menu to a plugin's dialog.
+ *
+ * Headlamp's Delete removes a cluster from the kubeconfig. A plugin that manages
+ * a cluster's lifecycle can claim that cluster's Delete instead: the menu then
+ * opens the plugin's dialog (registered with `registerClusterProviderDialog`)
+ * for every cluster `owns` returns true for. The first registered handler that
+ * owns a cluster is used; a handler that throws owns nothing. `owns` must be a
+ * function, and `dialog` must be a non-empty name other than Headlamp's own
+ * `deleteDynamic`, which opens the kubeconfig-only confirmation; any other
+ * handler is ignored.
+ *
+ * @param handler - Which clusters the plugin owns, and the dialog that deletes them.
+ * @returns Nothing.
+ *
+ * @example
+ *
+ * ```tsx
+ * import {
+ *   registerClusterProviderDeleteHandler,
+ *   registerClusterProviderDialog,
+ * } from '@kinvolk/headlamp-plugin/lib';
+ *
+ * registerClusterProviderDeleteHandler({
+ *   owns: cluster =>
+ *     cluster.meta_data?.extensions?.context_info?.provider === 'minikube.sigs.k8s.io',
+ *   dialog: 'deleteMinikube',
+ * });
+ * registerClusterProviderDialog(({ cluster, openConfirmDialog, setOpenConfirmDialog }) => (
+ *   <DeleteMinikube
+ *     cluster={cluster}
+ *     open={openConfirmDialog === 'deleteMinikube'}
+ *     onClose={() => setOpenConfirmDialog('')}
+ *   />
+ * ));
+ * ```
+ */
+export function registerClusterProviderDeleteHandler(handler: ClusterDeleteHandler) {
+  if (typeof handler?.owns !== 'function' || !isPluginDeleteDialog(handler.dialog)) {
+    console.error(
+      `Ignoring cluster delete handler: it needs an "owns" function and a "dialog" name that is not empty or ${BUILT_IN_DELETE_DIALOG}`
+    );
+    return;
+  }
+  store.dispatch(addDeleteHandler(handler));
+}
+
+/**
  * For adding a card to the Add Cluster page in the providers list.
  * @param item - The iformation to add to the Add Cluster page.
  *
@@ -1074,6 +1169,43 @@ export function registerAddClusterProvider(item: ClusterProviderInfo) {
 export interface AppThemeRegistrationOptions {
   /** Select the registered theme when the user has no saved theme preference. */
   default?: boolean;
+}
+
+/**
+ * Register a hook that runs once, before a cluster's views are rendered.
+ *
+ * Use it for any asynchronous work a cluster needs before it can be used —
+ * starting a proxy/tunnel, refreshing credentials, writing a kubeconfig
+ * context, warming a cache, and so on. The hook runs for every cluster that is
+ * opened individually, so a hook that only applies to some clusters should
+ * inspect the context and resolve immediately for the ones it does not own.
+ * Combined multi-cluster views currently skip pre-open hooks.
+ *
+ * The returned promise gates entry to the cluster: while it is pending the app
+ * shows a neutral loading state, and if it rejects the thrown error's message
+ * is shown to the user with a retry affordance. Multiple registered hooks run
+ * sequentially, in registration order; the cluster opens once all of them
+ * resolve, and the first rejection stops the rest.
+ *
+ * @param hook - The hook to run before a cluster is opened.
+ * @returns Nothing.
+ *
+ * @example
+ *
+ * ```ts
+ * import { registerClusterProviderPreOpen } from '@kinvolk/headlamp-plugin/lib';
+ *
+ * registerClusterProviderPreOpen(async ({ clusterConf, reportProgress, signal }) => {
+ *   if (!isMyCluster(clusterConf)) return;
+ *   reportProgress?.('Preparing cluster connection...');
+ *   await prepareClusterConnection({ clusterConf, signal });
+ * });
+ * ```
+ */
+export function registerClusterProviderPreOpen(hook: ClusterPreOpenHook): void {
+  if (registerClusterPreOpenHook(hook)) {
+    store.dispatch(clusterPreOpenHooksChanged());
+  }
 }
 
 /**

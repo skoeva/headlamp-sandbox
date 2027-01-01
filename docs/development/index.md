@@ -16,7 +16,7 @@ These are the required dependencies to get started. Other dependencies are pulle
 
 - [Node.js](https://nodejs.org/en/download/) >= 22.12.0 (LTS recommended). Many of us use [nvm](https://github.com/nvm-sh/nvm) for installing multiple versions of Node.
 - [npm](https://www.npmjs.com/) (>= 11.0.0)
-- [Go](https://go.dev/doc/install) (>= 1.25.9)
+- [Go](https://go.dev/doc/install) (>= 1.26.0)
 - [Kubernetes](https://kubernetes.io/), we suggest [minikube](https://minikube.sigs.k8s.io/docs/) as one good K8s installation for testing locally. Other k8s installations are supported (see [platforms](../platforms.md)).
 
 You can install the required frontend, app, and backend dependencies by running:
@@ -24,6 +24,13 @@ You can install the required frontend, app, and backend dependencies by running:
 ```bash
 npm run install:all
 ```
+
+## Code scanning
+
+The [Semgrep workflow](https://github.com/kubernetes-sigs/headlamp/blob/main/.github/workflows/semgrep.yml)
+checks Go, JavaScript, and TypeScript for potential security issues on pull
+requests and pushes to `main`, alongside existing CodeQL scans. Findings are
+available in GitHub code scanning for review.
 
 ## Build the code
 
@@ -259,7 +266,7 @@ Successfully tagged headlamp-k8s/headlamp:development
 $ docker run --network="host" -p 127.0.0.1:4466:4466/tcp --mount type=bind,source="/home/rene/.minikube",target=$HOME/.minikube --mount type=bind,source="$HOME/.kube",target=/root/.kube headlamp-k8s/headlamp:development /headlamp/headlamp-server -html-static-dir /headlamp/frontend -plugins-dir=/headlamp/plugins
 ```
 
-Then go to <https://localhost:4466> in your browser.
+Then go to `http://localhost:4466` in your browser.
 
 ### Minikube "in-cluster"
 
@@ -283,7 +290,7 @@ DOCKER_IMAGE_VERSION=development npm run image:build
 #### Create a deployment yaml
 
 ```bash
-kubectl create deployment headlamp -n kube-system --image=headlamp-k8s/headlamp:development -o yaml --dry-run=client -- /headlamp/headlamp-server -html-static-dir /headlamp/frontend -in-cluster -watch-plugins-changes false -plugins-dir=/headlamp/plugins > minikube-headlamp.yaml
+kubectl create deployment headlamp -n kube-system --image=headlamp-k8s/headlamp:development -o yaml --dry-run=client -- /headlamp/headlamp-server -html-static-dir /headlamp/frontend -in-cluster -watch-plugins-changes=false -plugins-dir=/headlamp/plugins > minikube-headlamp.yaml
 ```
 
 To use the local container image we change the `imagePullPolicy` to Never.
@@ -316,6 +323,7 @@ spec:
             - -html-static-dir
             - /headlamp/frontend
             - -in-cluster
+            - -watch-plugins-changes=false
             - -plugins-dir=/headlamp/plugins
           image: headlamp-k8s/headlamp:development
           name: headlamp

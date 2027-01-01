@@ -15,12 +15,11 @@
  */
 
 import React from 'react';
-import { useErrorState } from '../util';
-import { useConnectApi } from '.';
+import { type CancellablePromise, useConnectApi } from './api/v1/hooks';
 import { metrics } from './api/v1/metricsApi';
 import type { ApiError } from './api/v2/ApiError';
 import { KubeNodeSummaryStats, nodeSummaryStats } from './api/v2/nodeSummaryApi';
-import type { KubeCondition, KubeMetrics } from './cluster';
+import type { KubeMetrics, NodeCondition } from './cluster';
 import type { KubeObjectInterface } from './KubeObject';
 import { KubeObject } from './KubeObject';
 import { NODE_POOL_LABEL_KEYS } from './nodeConstants';
@@ -37,9 +36,7 @@ export interface KubeNode extends KubeObjectInterface {
      */
     allocatable?: { [key: string]: string };
     capacity?: { [key: string]: string };
-    conditions?: (Omit<KubeCondition, 'lastProbeTime' | 'lastUpdateTime'> & {
-      lastHeartbeatTime: string;
-    })[];
+    conditions?: NodeCondition[];
     nodeInfo?: {
       architecture: string;
       bootID: string;
@@ -55,6 +52,8 @@ export interface KubeNode extends KubeObjectInterface {
   };
   spec: {
     podCIDR: string;
+    /** One range per IP family on dual-stack nodes; podCIDR is the first of them. */
+    podCIDRs?: string[];
     taints: {
       key: string;
       value?: string;
@@ -62,6 +61,50 @@ export interface KubeNode extends KubeObjectInterface {
     }[];
     [otherProps: string]: any;
   };
+}
+
+/**
+ * Runs a polling API call and returns its latest data and error.
+ *
+ * Polling restarts whenever `key` changes. Data and errors that belong to a previous
+ * key are never returned, so switching to another node or cluster does not keep
+ * showing the old one's values, even if a late response for it arrives.
+ */
+function usePolling<T>(
+  key: string,
+  poll: (onData: (data: T) => void, onError: (err: ApiError) => void) => CancellablePromise
+): [T | null, ApiError | null] {
+  const [result, setResult] = React.useState<{
+    key: string;
+    data: T | null;
+    error: ApiError | null;
+  } | null>(null);
+
+  useConnectApi(
+    [
+      () => {
+        let active = true;
+        return poll(
+          data => {
+            if (active) {
+              setResult({ key, data, error: null });
+            }
+          },
+          error => {
+            if (active) {
+              setResult({ key, data: null, error });
+            }
+          }
+        ).then(cancel => () => {
+          active = false;
+          cancel();
+        });
+      },
+    ],
+    [key]
+  );
+
+  return result?.key === key ? [result.data, result.error] : [null, null];
 }
 
 class Node extends KubeObject<KubeNode> {
@@ -80,24 +123,9 @@ class Node extends KubeObject<KubeNode> {
 
   static useMetrics(cluster?: string): [KubeMetrics[] | null, ApiError | null] {
     // eslint-disable-next-line react-hooks/rules-of-hooks
-    const [nodeMetrics, setNodeMetrics] = React.useState<KubeMetrics[] | null>(null);
-    // eslint-disable-next-line react-hooks/rules-of-hooks
-    const [error, setError] = useErrorState(setNodeMetrics);
-
-    function setMetrics(metrics: KubeMetrics[]) {
-      setNodeMetrics(metrics);
-
-      if (metrics !== null) {
-        setError(null);
-      }
-    }
-
-    // eslint-disable-next-line react-hooks/rules-of-hooks
-    useConnectApi(
-      metrics.bind(null, '/apis/metrics.k8s.io/v1beta1/nodes', setMetrics, setError, cluster)
+    return usePolling(cluster ?? '', (onMetrics, onError) =>
+      metrics('/apis/metrics.k8s.io/v1beta1/nodes', onMetrics, onError, cluster)
     );
-
-    return [nodeMetrics, error];
   }
 
   static useNodeSummaryStats(
@@ -105,22 +133,9 @@ class Node extends KubeObject<KubeNode> {
     cluster?: string
   ): [KubeNodeSummaryStats | null, ApiError | null] {
     // eslint-disable-next-line react-hooks/rules-of-hooks
-    const [summaryStats, setSummaryStats] = React.useState<KubeNodeSummaryStats | null>(null);
-    // eslint-disable-next-line react-hooks/rules-of-hooks
-    const [error, setError] = useErrorState(setSummaryStats);
-
-    function setStats(stats: KubeNodeSummaryStats) {
-      setSummaryStats(stats);
-
-      if (stats !== null) {
-        setError(null);
-      }
-    }
-
-    // eslint-disable-next-line react-hooks/rules-of-hooks
-    useConnectApi(nodeSummaryStats.bind(null, nodeName || '', setStats, setError, cluster));
-
-    return [summaryStats, error];
+    return usePolling(JSON.stringify([cluster ?? '', nodeName ?? '']), (onStats, onError) =>
+      nodeSummaryStats(nodeName || '', onStats, onError, cluster)
+    );
   }
 
   getExternalIP(): string {
@@ -132,21 +147,30 @@ class Node extends KubeObject<KubeNode> {
   }
 
   /**
-   * Roles derived from the conventional `node-role.kubernetes.io/<role>` labels.
+   * Roles derived from the conventional `node-role.kubernetes.io/<role>` labels
+   * and the value of the older `kubernetes.io/role` label, like the ROLES column
+   * of `kubectl get nodes`.
    *
    * @see {@link https://kubernetes.io/docs/reference/labels-annotations-taints/#node-role-kubernetes-io}
    */
   getRoles(): string[] {
     const labels = this.metadata?.labels ?? {};
     const rolePrefix = 'node-role.kubernetes.io/';
-    return Object.keys(labels)
-      .filter(key => key.startsWith(rolePrefix))
-      .map(key => key.slice(rolePrefix.length));
+    const roles = new Set<string>();
+    for (const [key, value] of Object.entries(labels)) {
+      if (key.startsWith(rolePrefix)) {
+        roles.add(key.slice(rolePrefix.length));
+      } else if (key === 'kubernetes.io/role') {
+        roles.add(value);
+      }
+    }
+    roles.delete('');
+    return [...roles].sort();
   }
 
   /**
    * Returns the node pool name from well-known cloud provider labels.
-   * Supports GKE, AKS, EKS, kOps, and Cluster API.
+   * Supports GKE, AKS, EKS, kOps, Cluster API, and Karpenter.
    */
   getNodePool(): string {
     const labels = this.metadata.labels ?? {};

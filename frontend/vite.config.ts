@@ -15,10 +15,16 @@
  */
 
 import react from '@vitejs/plugin-react';
+import { resolve } from 'node:path';
 import { defineConfig } from 'vite';
 import { nodePolyfills } from 'vite-plugin-node-polyfills';
 import { viteStaticCopy } from 'vite-plugin-static-copy';
 import svgr from 'vite-plugin-svgr';
+
+const lazyDatePickersPath = resolve(
+  process.cwd(),
+  'src/components/common/Table/lazyDatePickers.tsx'
+);
 
 // Use environment variable for backend port, defaulting to 4466
 const backendPort = process.env.HEADLAMP_PORT || '4466';
@@ -39,6 +45,18 @@ export default defineConfig({
   },
   envPrefix: 'REACT_APP_',
   base: process.env.PUBLIC_URL,
+  resolve: {
+    alias: [
+      {
+        find: /^history$/,
+        replacement: resolve(process.cwd(), 'src/lib/router/history.ts'),
+      },
+      {
+        find: /^@mui\/x-date-pickers\/(DatePicker|DateTimePicker|TimePicker)$/,
+        replacement: lazyDatePickersPath,
+      },
+    ],
+  },
   server: {
     port: 3000,
     proxy: {
@@ -144,7 +162,7 @@ export default defineConfig({
       external: ['@axe-core/react'],
       output: {
         manualChunks(id: string) {
-          // Build smaller chunks for @mui, lodash, xterm, recharts
+          // Build smaller chunks for @mui, lodash, recharts
           if (id.includes('node_modules')) {
             if (id.includes('lodash')) {
               return 'vendor-lodash';
@@ -152,10 +170,6 @@ export default defineConfig({
 
             if (id.includes('@mui/material')) {
               return 'vendor-mui';
-            }
-
-            if (id.includes('xterm')) {
-              return 'vendor-xterm';
             }
 
             if (id.includes('recharts')) {

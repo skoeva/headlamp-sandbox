@@ -6,12 +6,12 @@ sidebar_position: 4
 
 Headlamp Desktop app supports installing plugins via the Plugin Catalog.
 
-There is also [documentation for using plugins Headlamp running in-cluster](../in-cluster/index.md#plugin-management).
+There is also [documentation for using plugins with Headlamp running in-cluster](../in-cluster/index.md#plugin-management).
 
 
 ## Plugin Catalog
 
-When you start the Headlamp app, you should see "Plugin Catalog" link in the sidebar.
+When you start the Headlamp app, you should see a "Plugin Catalog" link in the sidebar.
 
 You can use the interface to search through plugins and find the ones you want to install, update or remove.
 
@@ -32,13 +32,20 @@ The plugin install button is shown here.
 
 ![Plugin Catalog - Install button in plugin view](./images/plugin-catalog-view-install-button.png)
 
-### Installed plugins list
+### Managing installed plugins
 
-On this view, you can see which plugins you have installed. From here, you can disable them or uninstall them. 
+To manage installed plugins, open **Settings → Plugins** from the sidebar (or select the **Plugin Settings** gear icon in the Plugin Catalog header).
 
-Click on the individual plugin to remove or update it.
+From **Settings → Plugins**, you can:
 
-![Plugin Catalog - Installed plugins](./images/plugin-catalog-installed.png)
+- View all installed plugins along with their version, type, origin, and status.
+- Enable or disable plugins with the **Enable** switch, then select **Save & Apply** to reload Headlamp.
+- Uninstall user-installed plugins using the **Delete** button (trash icon).
+- Select a plugin's name to configure its settings.
+
+To update a catalog plugin to a newer version, open its page in the **Plugin Catalog** and select **Update**.
+
+![Plugin Settings - Installed Plugins](./images/settings-plugins.png)
 
 ### Official, Verified, and CNCF labels
 

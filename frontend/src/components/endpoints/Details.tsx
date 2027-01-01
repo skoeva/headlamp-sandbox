@@ -16,7 +16,7 @@
 
 import { useTranslation } from 'react-i18next';
 import { useLocation, useParams } from 'react-router-dom';
-import { ResourceClasses } from '../../lib/k8s';
+import { getResourceClass } from '../../lib/k8s';
 import Endpoints, { KubeEndpoint } from '../../lib/k8s/endpoints';
 import Empty from '../common/EmptyContent';
 import Link from '../common/Link';
@@ -77,10 +77,11 @@ export default function EndpointDetails(props: {
                             {
                               label: t('Target'),
                               getter: address => {
-                                const targetRefClass = !!address.targetRef?.kind
-                                  ? ResourceClasses[
-                                      address.targetRef?.kind as keyof typeof ResourceClasses
-                                    ]
+                                const targetRefClass = address.targetRef?.kind
+                                  ? getResourceClass(
+                                      address.targetRef.kind,
+                                      address.targetRef.apiVersion
+                                    )
                                   : null;
                                 if (!!targetRefClass) {
                                   return (
@@ -90,6 +91,7 @@ export default function EndpointDetails(props: {
                                         name: address.targetRef.name,
                                         namespace: address.targetRef.namespace,
                                       }}
+                                      activeCluster={item.cluster}
                                       state={{
                                         backLink: location,
                                       }}
@@ -103,7 +105,9 @@ export default function EndpointDetails(props: {
                               },
                             },
                           ]}
-                          reflectInURL="addresses"
+                          // Each subset has its own tables, so give each one its own URL
+                          // keys. Shared keys would make the tables share one page.
+                          reflectInURL={`subset${i + 1}.addresses`}
                         />
                         <SectionHeader noPadding title={t('Ports')} headerStyle="label" />
                         <SimpleTable
@@ -126,7 +130,7 @@ export default function EndpointDetails(props: {
                             },
                           ]}
                           defaultSortingColumn={1}
-                          reflectInURL="ports"
+                          reflectInURL={`subset${i + 1}.ports`}
                         />
                       </SectionBox>
                     ))

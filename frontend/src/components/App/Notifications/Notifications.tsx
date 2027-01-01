@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-import bellIcon from '@iconify/icons-mdi/bell';
+import '../icons';
 import { Icon } from '@iconify/react';
 import Badge from '@mui/material/Badge';
 import Box from '@mui/material/Box';
@@ -32,6 +32,7 @@ import { useDispatch } from 'react-redux';
 import { useHistory } from 'react-router';
 import { FixedSizeList, ListChildComponentProps } from 'react-window';
 import { getAutoConnectClusterNames } from '../../../helpers/clusterAutoConnect';
+import { formatClusterPathParam } from '../../../lib/cluster';
 import { useClustersConf } from '../../../lib/k8s';
 import Event, { useEventWarningList } from '../../../lib/k8s/event';
 import { createRouteURL } from '../../../lib/router/createRouteURL';
@@ -203,7 +204,8 @@ export default function Notifications() {
         const notification = new Notification({ message, date, cluster });
         notification.id = event.metadata.uid;
         notification.url =
-          createRouteURL('cluster', { cluster }) + `?eventsFilter=${notification.id}`;
+          createRouteURL('cluster', { clusterPathParam: formatClusterPathParam([cluster]) }) +
+          `?eventsFilter=${notification.id}`;
 
         changed = true;
 
@@ -279,11 +281,11 @@ export default function Notifications() {
         {!areAllNotificationsInDeleteState && areThereUnseenNotifications ? (
           <Badge variant="dot" color="error">
             <Tooltip title={`${t('translation|You have unread notifications')}`}>
-              <Icon icon={bellIcon} />
+              <Icon icon="mdi:bell" />
             </Tooltip>
           </Badge>
         ) : (
-          <Icon icon={bellIcon} />
+          <Icon icon="mdi:bell" />
         )}
       </IconButton>
       <Popover

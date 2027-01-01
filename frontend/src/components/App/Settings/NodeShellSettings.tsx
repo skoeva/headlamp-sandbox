@@ -25,6 +25,7 @@ import {
   DEFAULT_NODE_SHELL_NAMESPACE,
 } from '../../../helpers/clusterSettings';
 import { useTypedSelector } from '../../../redux/hooks';
+import { useSetting } from '../../../settings/useAdminSettings';
 import { NameValueTable } from '../../common/NameValueTable';
 import SectionBox from '../../common/SectionBox';
 import { isValidNamespaceFormat } from './util';
@@ -36,7 +37,7 @@ interface SettingsProps {
 }
 
 export default function NodeShellSettings(props: SettingsProps) {
-  const { clusterSettings, setClusterSettings } = props;
+  const { cluster, clusterSettings, setClusterSettings } = props;
   const { t } = useTranslation(['translation']);
   const defaultNodeShellImage =
     useTypedSelector(state => state.config?.defaultNodeShellImage) ||
@@ -47,16 +48,33 @@ export default function NodeShellSettings(props: SettingsProps) {
 
   const nodeShellLabelID = 'node-shell-enabled-label';
 
-  const namespace = clusterSettings.nodeShellTerminal?.namespace ?? '';
-  const image = clusterSettings.nodeShellTerminal?.linuxImage ?? '';
-  const isEnabled = clusterSettings.nodeShellTerminal?.isEnabled ?? true;
+  const adminLinuxImage = useSetting<string>('clusters.*.nodeShellTerminal.linuxImage', cluster);
+  const adminIsEnabled = useSetting<boolean>('clusters.*.nodeShellTerminal.isEnabled', cluster);
+  const adminNamespace = useSetting<string>('clusters.*.nodeShellTerminal.namespace', cluster);
+
+  const namespace =
+    adminNamespace.disabled || adminNamespace.hidden
+      ? adminNamespace.value ?? ''
+      : clusterSettings.nodeShellTerminal?.namespace ?? adminNamespace.value ?? '';
+  // When a setting is admin-managed (disabled or hidden) the admin value is
+  // forced; otherwise the user's cluster setting wins, falling back to the
+  // admin-provided default.
+  const image =
+    adminLinuxImage.disabled || adminLinuxImage.hidden
+      ? adminLinuxImage.value ?? ''
+      : clusterSettings.nodeShellTerminal?.linuxImage ?? adminLinuxImage.value ?? '';
+  const isEnabled =
+    adminIsEnabled.disabled || adminIsEnabled.hidden
+      ? adminIsEnabled.value ?? true
+      : clusterSettings.nodeShellTerminal?.isEnabled ?? adminIsEnabled.value ?? true;
 
   const [namespaceInput, setNamespaceInput] = React.useState(namespace);
   React.useEffect(() => {
     setNamespaceInput(namespace);
-  }, [namespace]);
+  }, [namespace, adminNamespace.disabled]);
 
-  const isValidNamespace = isValidNamespaceFormat(namespaceInput);
+  const displayedNamespace = adminNamespace.disabled ? namespace : namespaceInput;
+  const isValidNamespace = isValidNamespaceFormat(displayedNamespace);
   const invalidNamespaceMessage = t(
     "translation|Namespaces must contain only lowercase alphanumeric characters or '-', and must start and end with an alphanumeric character."
   );
@@ -69,30 +87,37 @@ export default function NodeShellSettings(props: SettingsProps) {
   }
 
   return (
-    <SectionBox title={t('translation|Node Shell Settings')} headerProps={{ headerStyle: 'label' }}>
+    <SectionBox
+      title={t('translation|Node Shell Settings')}
+      headerProps={{ headerStyle: 'normal' }}
+    >
       <NameValueTable
         rows={[
           {
             name: (
               <Typography id={nodeShellLabelID}>{t('translation|Enable Node Shell')}</Typography>
             ),
+            hide: adminIsEnabled.hidden,
             value: (
               <Switch
                 inputProps={{ 'aria-labelledby': nodeShellLabelID }}
                 checked={isEnabled}
                 onChange={e => updateNodeShell({ isEnabled: e.target.checked })}
+                disabled={adminIsEnabled.disabled}
               />
             ),
           },
           {
             name: 'Linux Image',
+            hide: adminLinuxImage.hidden,
             value: (
               <TextField
                 onChange={event => {
-                  const value = event.target.value.replace(' ', '');
+                  const value = event.target.value.replace(/\s/g, '');
                   updateNodeShell({ linuxImage: value });
                 }}
                 value={image}
+                disabled={adminLinuxImage.disabled}
                 placeholder={defaultNodeShellImage}
                 helperText={t(
                   'translation|The default image is used for dropping a shell into a node (when not specified directly).'
@@ -110,16 +135,18 @@ export default function NodeShellSettings(props: SettingsProps) {
           },
           {
             name: 'Namespace',
+            hide: adminNamespace.hidden,
             value: (
               <TextField
                 onChange={event => {
-                  const value = event.target.value.replace(' ', '');
+                  const value = event.target.value.replace(/\s/g, '');
                   setNamespaceInput(value);
                   if (isValidNamespaceFormat(value) || value === '') {
                     updateNodeShell({ namespace: value });
                   }
                 }}
-                value={namespaceInput}
+                value={displayedNamespace}
+                disabled={adminNamespace.disabled}
                 placeholder={defaultNodeShellNamespace}
                 error={!isValidNamespace}
                 helperText={

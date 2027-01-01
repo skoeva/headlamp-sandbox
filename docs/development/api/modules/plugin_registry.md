@@ -18,6 +18,8 @@
 - [AppLogoProps](../interfaces/plugin_registry.AppLogoProps.md)
 - [AppThemeRegistrationOptions](../interfaces/plugin_registry.AppThemeRegistrationOptions.md)
 - [ClusterChooserProps](../interfaces/plugin_registry.ClusterChooserProps.md)
+- [ClusterDeleteHandler](../interfaces/plugin_registry.ClusterDeleteHandler.md)
+- [ClusterPreOpenContext](../interfaces/plugin_registry.ClusterPreOpenContext.md)
 - [CreateResourceEvent](../interfaces/plugin_registry.CreateResourceEvent.md)
 - [DeleteResourceEvent](../interfaces/plugin_registry.DeleteResourceEvent.md)
 - [DetailsViewSectionProps](../interfaces/plugin_registry.DetailsViewSectionProps.md)
@@ -81,6 +83,36 @@ ___
 #### Defined in
 
 [components/cluster/ClusterChooser.tsx:10](https://github.com/kubernetes-sigs/headlamp/blob/072d2509b/frontend/src/components/cluster/ClusterChooser.tsx#L10)
+
+___
+
+### ClusterPreOpenHook
+
+Ƭ **ClusterPreOpenHook**: (`context`: [`ClusterPreOpenContext`](../interfaces/plugin_registry.ClusterPreOpenContext.md)) => `Promise`<`void`>
+
+A hook run once, before a cluster's views are rendered.
+
+Use it to perform asynchronous preparation such as starting a proxy, refreshing
+credentials, or writing a kubeconfig context. Hooks run for each single-cluster
+open; combined multi-cluster views currently skip preparation.
+
+#### Type declaration
+
+▸ (`context`): `Promise`<`void`>
+
+##### Parameters
+
+| Name | Type |
+| :------ | :------ |
+| `context` | [`ClusterPreOpenContext`](../interfaces/plugin_registry.ClusterPreOpenContext.md) |
+
+##### Returns
+
+`Promise`<`void`>
+
+#### Defined in
+
+[redux/clusterProviderSlice.ts:94](https://github.com/kubernetes-sigs/headlamp/blob/1079044ed/frontend/src/redux/clusterProviderSlice.ts#L94)
 
 ___
 
@@ -427,6 +459,165 @@ registerClusterEmptyState(({ defaultContent }) => (
 #### Defined in
 
 [plugin/registry.tsx:972](https://github.com/kubernetes-sigs/headlamp/blob/558672b5a/frontend/src/plugin/registry.tsx#L972)
+
+___
+
+### registerClusterProviderDeleteHandler
+
+▸ **registerClusterProviderDeleteHandler**(`handler`): `void`
+
+Route Delete in the Home page's cluster action menu to a plugin's dialog.
+
+Headlamp's Delete removes a cluster from the kubeconfig. A plugin that manages
+a cluster's lifecycle can claim that cluster's Delete instead: the menu then
+opens the plugin's dialog (registered with `registerClusterProviderDialog`)
+for every cluster `owns` returns true for. The first registered handler that
+owns a cluster is used; a handler that throws owns nothing. `owns` must be a
+function, and `dialog` must be a non-empty name other than Headlamp's own
+`deleteDynamic`, which opens the kubeconfig-only confirmation; any other
+handler is ignored.
+
+**`example`**
+
+```tsx
+import {
+  registerClusterProviderDeleteHandler,
+  registerClusterProviderDialog,
+} from '@kinvolk/headlamp-plugin/lib';
+
+registerClusterProviderDeleteHandler({
+  owns: cluster =>
+    cluster.meta_data?.extensions?.context_info?.provider === 'minikube.sigs.k8s.io',
+  dialog: 'deleteMinikube',
+});
+registerClusterProviderDialog(({ cluster, openConfirmDialog, setOpenConfirmDialog }) => (
+  <DeleteMinikube
+    cluster={cluster}
+    open={openConfirmDialog === 'deleteMinikube'}
+    onClose={() => setOpenConfirmDialog('')}
+  />
+));
+```
+
+#### Parameters
+
+| Name | Type | Description |
+| :------ | :------ | :------ |
+| `handler` | [`ClusterDeleteHandler`](../interfaces/plugin_registry.ClusterDeleteHandler.md) | Which clusters the plugin owns, and the dialog that deletes them. |
+
+#### Returns
+
+`void`
+
+Nothing.
+
+#### Defined in
+
+[plugin/registry.tsx:1087](https://github.com/kubernetes-sigs/headlamp/blob/26c4d351d/frontend/src/plugin/registry.tsx#L1087)
+
+___
+
+### registerClusterStatus
+
+▸ **registerClusterStatus**(`item`): `void`
+
+Register a new cluster status component.
+
+Registered callbacks are tried in registration order for each cluster row;
+the first one that returns a React element is shown. Return `null` to let
+the next registered callback (and finally Headlamp's default status) handle
+the cluster. Each callback is called as a plain function inside its own
+component, so it may use hooks. It must be a function: a class component,
+`React.memo` or `defaultProps` will not work.
+
+Each callback also gets `defaultStatus`: what the cell would show if it
+returned `null`. That is the status from the next callback that handles
+the cluster, or Headlamp's own status (with its Connect action) if no later
+callback does. Render it to add to the status instead of replacing it. The
+Status column still sorts and filters by Headlamp's own status value, not
+by what a callback renders.
+
+**`example`**
+
+```tsx
+import { registerClusterStatus } from '@kinvolk/headlamp-plugin/lib';
+import { ClusterStatus } from './ClusterStatus';
+registerClusterStatus(({ cluster, error }) => {
+  if (!isElectron() || !isMinikube(cluster)) {
+    return null;
+  }
+  return <ClusterStatus cluster={cluster} error={error} />;
+});
+```
+
+**`example`**
+
+```tsx
+// Add a marker in front of the status Headlamp would show.
+registerClusterStatus(({ cluster, defaultStatus }) => {
+  if (!isPrivate(cluster)) {
+    return null;
+  }
+  return (
+    <Box display="flex" alignItems="center" gap={0.5}>
+      <Icon icon="mdi:lock" aria-label="Private cluster" />
+      {defaultStatus}
+    </Box>
+  );
+});
+```
+
+#### Parameters
+
+| Name | Type | Description |
+| :------ | :------ | :------ |
+| `item` | `ClusterStatusComponent` | The component to register. Receives `{ cluster, error, defaultStatus }` props. |
+
+#### Returns
+
+`void`
+
+#### Defined in
+
+[plugin/registry.tsx:978](https://github.com/kubernetes-sigs/headlamp/blob/main/frontend/src/plugin/registry.tsx#L978)
+
+___
+
+### registerClusterProviderPreOpen
+
+▸ **registerClusterProviderPreOpen**(`hook`): `void`
+
+Register a hook that runs once, before a cluster's views are rendered.
+
+The returned promise gates entry to the cluster. While it is pending the app
+shows a connecting state, and if it rejects the error is shown with a retry
+affordance. Multiple hooks run sequentially in registration order.
+
+**`example`**
+
+```ts
+import { registerClusterProviderPreOpen } from '@kinvolk/headlamp-plugin/lib';
+
+registerClusterProviderPreOpen(async ({ clusterConf, reportProgress, signal }) => {
+  if (!isMyCluster(clusterConf)) return;
+  reportProgress?.('Preparing cluster connection...');
+  await prepareClusterConnection({ clusterConf, signal });
+});
+```
+
+#### Parameters
+
+| Name | Type | Description |
+| :------ | :------ | :------ |
+| `hook` | [`ClusterPreOpenHook`](plugin_registry.md#clusterpreopenhook) | The hook to run before a cluster is opened. |
+
+#### Returns
+
+`void`
+
+#### Defined in
+
+[plugin/registry.tsx:1102](https://github.com/kubernetes-sigs/headlamp/blob/1079044ed/frontend/src/plugin/registry.tsx#L1102)
 
 ___
 

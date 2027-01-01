@@ -21,6 +21,7 @@
 import _ from 'lodash';
 
 const RAM_TYPES = ['Bi', 'Ki', 'Mi', 'Gi', 'Ti', 'Pi', 'Ei'];
+const RAM_PRECISION = 1;
 const UNITS = ['B', 'K', 'M', 'G', 'T', 'P', 'E'];
 
 export const TO_GB = 1024 * 1024 * 1024;
@@ -81,13 +82,13 @@ function parseUnitsOfBytes(value: string): number {
 
 export function unparseRam(value: number) {
   let i = 0;
-  while (value >= 1024 && i < RAM_TYPES.length - 1) {
+  while (_.round(value, RAM_PRECISION) >= 1024 && i < RAM_TYPES.length - 1) {
     i++;
     value /= 1024; // eslint-disable-line no-param-reassign
   }
 
   return {
-    value: _.round(value, 1),
+    value: _.round(value, RAM_PRECISION),
     unit: RAM_TYPES[i],
   };
 }
@@ -126,8 +127,11 @@ export function divideK8sResources(
   b: string,
   resourceType: 'cpu' | 'memory' = 'memory'
 ): number {
-  if (resourceType === 'cpu') {
-    return parseCpu(a) / parseCpu(b);
+  const divisor = resourceType === 'cpu' ? parseCpu(b) : parseUnitsOfBytes(b);
+  if (divisor <= 0 || !Number.isFinite(divisor)) {
+    throw new Error(`Divisor must be greater than 0: ${b}`);
   }
-  return parseUnitsOfBytes(a) / parseUnitsOfBytes(b);
+
+  const dividend = resourceType === 'cpu' ? parseCpu(a) : parseUnitsOfBytes(a);
+  return dividend / divisor;
 }

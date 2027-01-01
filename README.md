@@ -34,7 +34,7 @@ with plugins to extend its functionality.
 
 <table>
     <tr>
-        <td width="33%"><img src="https://raw.githubusercontent.com/kubernetes-sigs/headlamp/screenshots/screenshots/home.png" alt="Cluster overview"></td>
+        <td width="33%"><img src="https://raw.githubusercontent.com/kubernetes-sigs/headlamp/screenshots/screenshots/home.png" alt="Home"></td>
         <td width="33%"><img src="https://raw.githubusercontent.com/kubernetes-sigs/headlamp/screenshots/screenshots/cluster_chooser.png" alt="Cluster chooser"></td>
     </tr>
     <tr>
@@ -109,6 +109,7 @@ Join the community and contribute:
 
 ## Roadmap and release planning
 
+See our [Roadmap](./ROADMAP.md) for overall project direction and scope.
 Track upcoming releases in [GitHub milestones](https://github.com/kubernetes-sigs/headlamp/milestones)
 and proposed changes in [GitHub issues](https://github.com/kubernetes-sigs/headlamp/issues).
 See the [release notes](https://github.com/kubernetes-sigs/headlamp/releases) for changes in published versions.

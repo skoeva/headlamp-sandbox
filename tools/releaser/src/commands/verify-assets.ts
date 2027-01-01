@@ -1,3 +1,19 @@
+/*
+ * Copyright 2025 The Kubernetes Authors
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
 import chalk from 'chalk';
 import fs from 'fs';
 import path from 'path';
@@ -7,17 +23,28 @@ import { sanitizeVersion, isValidVersion } from '../utils/version.js';
 /**
  * Checks that each file is attached to the release under the same name, and
  * that the attached copy matches the local file. Exits with an error otherwise.
+ *
+ * @param releaseVersion Expected tag version, optionally prefixed with `v`.
+ * @param files Local paths whose basenames identify the assets to compare byte for byte.
+ * @param options Optional restriction to the release selected before upload.
  */
-export async function verifyAssets(releaseVersion: string, files: string[]): Promise<void> {
+export async function verifyAssets(
+  releaseVersion: string,
+  files: string[],
+  options: {
+    /** Numeric GitHub release ID; the pinned release must still have the expected tag. */
+    releaseId?: string;
+  } = {}
+): Promise<void> {
   const version = sanitizeVersion(releaseVersion);
   if (!isValidVersion(version)) {
     console.error(chalk.red(`Error: Invalid semantic version format "${version}".`));
     process.exit(1);
   }
 
-  const release = await getRelease(version);
-  if (!release) {
-    console.error(chalk.red(`Error: No release found for version ${version}`));
+  const release = await getRelease(version, options.releaseId);
+  if (!release || release.tag_name !== `v${version}`) {
+    console.error(chalk.red(`Error: No matching release found for tag v${version}`));
     process.exit(1);
   }
 

@@ -15,8 +15,8 @@
  */
 
 import { addBackstageAuthHeaders } from '../../../../helpers/addBackstageAuthHeaders';
-import { findKubeconfigByClusterName } from '../../../../stateless/findKubeconfigByClusterName';
 import { getUserIdFromLocalStorage } from '../../../../stateless/getUserIdFromLocalStorage';
+import { getRequestKubeconfig } from '../../discoveryOrigin';
 import { clusterFetch } from '../v2/fetch';
 import { JSON_HEADERS } from './constants';
 
@@ -70,13 +70,17 @@ export async function startPortForward(
   address: string = '',
   id: string = ''
 ): Promise<PortForward> {
-  const kubeconfig = await findKubeconfigByClusterName(cluster);
+  const kubeconfig = await getRequestKubeconfig(cluster);
   const headers = new Headers(addBackstageAuthHeaders(JSON_HEADERS));
 
   // This means cluster is dynamically configured.
   if (kubeconfig !== null) {
     headers.set('X-HEADLAMP-USER-ID', getUserIdFromLocalStorage());
   }
+  const trimmedPort = port?.trim();
+  const normalizedPort =
+    trimmedPort && /^[0-9]+$/.test(trimmedPort) ? String(Number(trimmedPort)) : port;
+
   const request: PortForwardRequest = {
     namespace,
     pod: podname,
@@ -85,7 +89,7 @@ export async function startPortForward(
     serviceNamespace,
     id: id,
     address,
-    port,
+    port: normalizedPort,
   };
   return clusterFetch('/portforward', {
     method: 'POST',
@@ -119,13 +123,12 @@ export async function startPortForward(
   });
 }
 
-// @todo: stopOrDelete true is confusing, rename this param to justStop?
 /**
  * Stops or deletes a portforward with the specified details.
  *
  * @param cluster - The cluster to portforward for.
  * @param id - The id to portforward for.
- * @param stopOrDelete - Whether to stop or delete the portforward. True for stop, false for delete.
+ * @param justStop - Whether to stop or delete the portforward. True for stop, false for delete.
  *
  * @returns The response from the API.
  * @throws {Error} if the request fails.
@@ -133,9 +136,9 @@ export async function startPortForward(
 export async function stopOrDeletePortForward(
   cluster: string,
   id: string,
-  stopOrDelete: boolean = true
+  justStop: boolean = true
 ): Promise<string> {
-  const kubeconfig = await findKubeconfigByClusterName(cluster);
+  const kubeconfig = await getRequestKubeconfig(cluster);
   const headers = new Headers(addBackstageAuthHeaders(JSON_HEADERS));
 
   // This means cluster is dynamically configured.
@@ -148,7 +151,7 @@ export async function stopOrDeletePortForward(
     headers: headers,
     body: JSON.stringify({
       id,
-      stopOrDelete,
+      stopOrDelete: justStop,
     }),
     cluster,
   }).then(async response => {
@@ -168,7 +171,7 @@ export async function stopOrDeletePortForward(
  * @returns the list of port forwards for the cluster.
  */
 export async function listPortForward(cluster: string): Promise<PortForward[]> {
-  const kubeconfig = await findKubeconfigByClusterName(cluster);
+  const kubeconfig = await getRequestKubeconfig(cluster);
   const headers = new Headers(addBackstageAuthHeaders(JSON_HEADERS));
 
   // This means cluster is dynamically configured.

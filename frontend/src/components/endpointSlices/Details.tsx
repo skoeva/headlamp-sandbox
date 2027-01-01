@@ -17,7 +17,7 @@
 import Box from '@mui/material/Box';
 import { useTranslation } from 'react-i18next';
 import { useParams } from 'react-router-dom';
-import EndpointSlice from '../../lib/k8s/endpointSlices';
+import EndpointSlice, { KubeEndpointSlicePort } from '../../lib/k8s/endpointSlices';
 import { SectionBox, SimpleTable, StatusLabel } from '../common';
 import { DetailsGrid } from '../common/Resource';
 
@@ -78,13 +78,15 @@ export default function EndpointSliceDetails(props: {
                       getter: endpoint => (
                         <>
                           <Box display="inline-block">
-                            <StatusLabel status={endpoint.conditions?.ready ? 'success' : 'error'}>
+                            <StatusLabel
+                              status={endpoint.conditions?.ready !== false ? 'success' : 'error'}
+                            >
                               {t('Ready')}
                             </StatusLabel>
                           </Box>
                           <Box display="inline-block">
                             <StatusLabel
-                              status={endpoint.conditions?.serving ? 'success' : 'error'}
+                              status={endpoint.conditions?.serving !== false ? 'success' : 'error'}
                             >
                               {t('Serving')}
                             </StatusLabel>
@@ -128,6 +130,14 @@ export default function EndpointSliceDetails(props: {
                       datum: 'protocol',
                       sort: true,
                     },
+                    ...(item?.spec.ports?.some(p => p.appProtocol)
+                      ? [
+                          {
+                            label: t('App Protocol'),
+                            getter: ({ appProtocol }: KubeEndpointSlicePort) => appProtocol ?? '-',
+                          },
+                        ]
+                      : []),
                   ]}
                   defaultSortingColumn={1}
                   reflectInURL="ports"

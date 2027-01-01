@@ -510,9 +510,10 @@ export default function EditorDialog(props: EditorDialogProps) {
         values.forEach((value: any, index: number) => {
           if (value.status === 'rejected') {
             let msg;
-            const kind = newItems[index].kind;
-            const name = newItems[index].metadata.name;
-            const apiVersion = newItems[index].apiVersion;
+            const kind = newItems[index]?.kind || '';
+            const name =
+              newItems[index]?.metadata?.name || newItems[index]?.metadata?.generateName || '';
+            const apiVersion = newItems[index]?.apiVersion || '';
             if (newItems.length === 1) {
               msg = t('translation|Failed to create {{ kind }} {{ name }}.', { kind, name });
             } else {
@@ -744,14 +745,41 @@ export default function EditorDialog(props: EditorDialogProps) {
   const dialogTitleId = useId('editor-dialog-title-');
   const editorId = useId('editor-textarea-');
 
+  const handleUploadedCode: React.Dispatch<
+    React.SetStateAction<{ code: string; format: string }>
+  > = next => {
+    window.clearTimeout(lastCodeCheckHandler.current);
+    const nextCode = typeof next === 'function' ? next(codeRef.current) : next;
+    const { error: err, format } = getObjectsFromCode({
+      code: nextCode.code || '',
+      format: nextCode.format || originalCodeRef.current.format,
+    });
+    if (!useSimpleEditor && monacoRef.current && editorRef.current) {
+      const model =
+        typeof editorRef.current.getModel === 'function' ? editorRef.current.getModel() : null;
+      if (model) {
+        monacoRef.current.editor.setModelMarkers(model, 'headlamp-yaml-parse', []);
+      }
+    }
+    setError(err?.message || '');
+    setCode({ code: nextCode.code, format });
+    if (onEditorChanged) {
+      onEditorChanged(nextCode.code);
+    }
+  };
+
   const content = !item ? (
     <Loader title={t('Loading editor')} />
   ) : (
     <React.Fragment>
-      {uploadFiles ? <UploadDialog setUploadFiles={setUploadFiles} setCode={setCode} /> : ''}
+      {uploadFiles ? (
+        <UploadDialog setUploadFiles={setUploadFiles} setCode={handleUploadedCode} />
+      ) : (
+        ''
+      )}
       <DialogContent
         sx={{
-          minHeight: '400px',
+          minHeight: noDialog ? 0 : '400px',
           height: '80%',
           overflowY: 'auto',
           display: 'flex',

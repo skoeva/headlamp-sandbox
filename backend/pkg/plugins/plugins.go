@@ -26,6 +26,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -40,6 +41,19 @@ const (
 	PluginListKey           = "PLUGIN_LIST"
 	PluginCanSendRefreshKey = "PLUGIN_CAN_SEND_REFRESH"
 	subFolderWatchInterval  = 5 * time.Second
+)
+
+// Errors returned by Delete. Callers can use errors.Is to tell a missing plugin and
+// bad input (client errors) apart from unexpected failures such as filesystem errors.
+var (
+	// ErrPluginNotFound means no deletable plugin matched the request. Its text is
+	// "not found" so the messages that wrap it read naturally.
+	ErrPluginNotFound = errors.New("not found")
+	// ErrInvalidPluginType means the plugin type is neither "user" nor "development".
+	ErrInvalidPluginType = errors.New("invalid plugin type")
+	// ErrInvalidPluginName means the plugin name does not resolve to a direct
+	// subdirectory of a plugin directory.
+	ErrInvalidPluginName = errors.New("invalid plugin name")
 )
 
 // Structured-log field names that recur across multiple log sites.
@@ -78,6 +92,10 @@ func Watch(ctx context.Context, watchPath string, notify chan<- string, ready ..
 
 	defer func() { _ = watcher.Close() }()
 
+	// rescan asks the scanning goroutine to look for new folders right away.
+	// One slot is enough: a request made during a scan stays queued for the next one.
+	rescan := make(chan struct{}, 1)
+
 	go func() {
 		defer func() {
 			if r := recover(); r != nil {
@@ -92,7 +110,7 @@ func Watch(ctx context.Context, watchPath string, notify chan<- string, ready ..
 			r = ready[0]
 		}
 
-		periodicallyWatchSubfolders(ctx, watcher, notify, watchPath, subFolderWatchInterval, r)
+		periodicallyWatchSubfolders(ctx, watcher, notify, watchPath, subFolderWatchInterval, rescan, r)
 	}()
 
 	for {
@@ -102,6 +120,14 @@ func Watch(ctx context.Context, watchPath string, notify chan<- string, ready ..
 
 			return
 		case event := <-watcher.Events:
+			if isNewFolder(event) {
+				// Never block here: this loop must keep draining watcher.Events.
+				select {
+				case rescan <- struct{}{}:
+				default:
+				}
+			}
+
 			select {
 			case notify <- event.Name + ":" + event.Op.String():
 			case <-ctx.Done():
@@ -114,6 +140,18 @@ func Watch(ctx context.Context, watchPath string, notify chan<- string, ready ..
 	}
 }
 
+// isNewFolder reports whether the event is for a folder that was just created.
+// It doesn't follow symlinks, because the scan for new folders doesn't either.
+func isNewFolder(event fsnotify.Event) bool {
+	if !event.Has(fsnotify.Create) {
+		return false
+	}
+
+	info, err := os.Lstat(event.Name)
+
+	return err == nil && info.IsDir()
+}
+
 // periodicallyWatchSubfolders periodically walks the path and adds any new directories to the watcher.
 // This is needed because fsnotify doesn't watch subfolders.
 // It runs until the provided context is cancelled.
@@ -123,6 +161,7 @@ func periodicallyWatchSubfolders(
 	notify chan<- string,
 	dirPath string,
 	interval time.Duration,
+	rescan <-chan struct{},
 	ready chan<- struct{},
 ) {
 	walk := func() {
@@ -172,13 +211,21 @@ func periodicallyWatchSubfolders(
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			walk()
-		}
+	for waitForNextScan(ctx, ticker.C, rescan) {
+		walk()
+	}
+}
+
+// waitForNextScan blocks until the next scan is due, either because the interval
+// passed or because a rescan was requested. It returns false once ctx is cancelled.
+func waitForNextScan(ctx context.Context, tick <-chan time.Time, rescan <-chan struct{}) bool {
+	select {
+	case <-ctx.Done():
+		return false
+	case <-tick:
+		return true
+	case <-rescan:
+		return true
 	}
 }
 
@@ -569,7 +616,7 @@ func HandlePluginReload(cache cache.Cache[interface{}], w http.ResponseWriter) {
 		logger.Log(logger.LevelInfo, nil, nil, "Sending reload plugins signal to frontend")
 
 		// Allow JavaScript access to X-Reload header. Because denied by default.
-		w.Header().Set("Access-Control-Expose-Headers", "X-Reload")
+		w.Header().Add("Access-Control-Expose-Headers", "X-Reload")
 		w.Header().Set("X-Reload", "reload")
 
 		// set the plugin refresh key to false
@@ -604,7 +651,9 @@ func tryDeletePlugin(dir string, filename string) (bool, error) {
 	}
 
 	if !isSubdirectory(absDir, absPath) {
-		return false, fmt.Errorf("plugin path '%s' is not a subdirectory of '%s'", absPath, absDir)
+		// Do not include absPath/absDir: the message can reach HTTP clients.
+		return false, fmt.Errorf("%w '%s': must be a direct subdirectory of a plugin directory",
+			ErrInvalidPluginName, filename)
 	}
 
 	if err := os.RemoveAll(absPath); err != nil && !os.IsNotExist(err) {
@@ -623,11 +672,14 @@ func tryDeletePlugin(dir string, filename string) (bool, error) {
 //
 // Without the type=user catalog fallback, migrated plugins such as
 // headlamp_kubescape fail to delete even though they are listed as user.
-// Returns an error if the plugin is not found or if it's a shipped plugin.
+// Returns an error wrapping ErrPluginNotFound if the plugin is not found or is a
+// shipped plugin, ErrInvalidPluginType or ErrInvalidPluginName for bad input, and
+// any other error for unexpected failures (for example filesystem errors, whose
+// messages may contain server paths and must not be shown to clients).
 func Delete(userPluginDir, pluginDir, filename, pluginType string) error {
 	// Validate plugin type if provided
 	if pluginType != "" && pluginType != PluginTypeUser && pluginType != PluginTypeDevelopment {
-		return fmt.Errorf("invalid plugin type '%s': must be 'user' or 'development'", pluginType)
+		return fmt.Errorf("%w '%s': must be 'user' or 'development'", ErrInvalidPluginType, pluginType)
 	}
 
 	// Attempt deletion according to requested/implicit order
@@ -656,16 +708,17 @@ func Delete(userPluginDir, pluginDir, filename, pluginType string) error {
 		}
 
 		if pluginType == PluginTypeDevelopment && !deleted {
-			return fmt.Errorf("plugin '%s' not found in development directory", filename)
+			return fmt.Errorf("plugin '%s' %w in development directory", filename, ErrPluginNotFound)
 		}
 	}
 
 	if pluginType == PluginTypeUser && !deleted {
-		return fmt.Errorf("plugin '%s' not found in user-plugins or development directory", filename)
+		return fmt.Errorf("plugin '%s' %w in user-plugins or development directory", filename, ErrPluginNotFound)
 	}
 
 	if !deleted {
-		return fmt.Errorf("plugin '%s' not found or cannot be deleted (shipped plugins cannot be deleted)", filename)
+		return fmt.Errorf("plugin '%s' %w or cannot be deleted (shipped plugins cannot be deleted)",
+			filename, ErrPluginNotFound)
 	}
 
 	return nil
@@ -677,5 +730,39 @@ func isSubdirectory(parentDir, dirPath string) bool {
 		return false
 	}
 
-	return !strings.HasPrefix(rel, "..") && !strings.HasPrefix(rel, ".")
+	// filepath.Rel reports "." when the two paths are the same directory. A directory
+	// is not a subdirectory of itself, and returning true here would let an empty
+	// plugin name resolve to the plugin root.
+	if rel == "." {
+		return false
+	}
+
+	// filepath.IsLocal answers the question this guard is actually asking: does the
+	// path stay inside the tree it is relative to. It inspects path components, so a
+	// directory named "..foo" is recognised as a child while a real escape, which
+	// always produces a ".." component, is rejected.
+	if !filepath.IsLocal(rel) {
+		return false
+	}
+
+	// On Windows, Win32 strips trailing dots and spaces from path components,
+	// turning names like "..." or ". " into "." or ".." and allowing deletion
+	// of the plugin root itself.
+	if runtime.GOOS == "windows" && hasWindowsDotAlias(rel) {
+		return false
+	}
+
+	return true
+}
+
+func hasWindowsDotAlias(rel string) bool {
+	for _, part := range strings.FieldsFunc(rel, func(r rune) bool {
+		return r == '/' || r == '\\'
+	}) {
+		if strings.TrimRight(part, ". ") == "" {
+			return true
+		}
+	}
+
+	return false
 }

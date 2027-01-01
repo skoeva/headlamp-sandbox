@@ -206,6 +206,39 @@ describe('diagnostics helpers', () => {
     );
   });
 
+  it('warns about unavailable replicas when none are ready and the API omits readyReplicas', () => {
+    // A ReplicaSet with no ready pods: the API leaves zero counts out of its status.
+    const replicaSet = {
+      kind: 'ReplicaSet',
+      metadata: { name: 'none-ready', namespace: 'default' },
+      spec: { replicas: 2 },
+      status: { replicas: 2, fullyLabeledReplicas: 2, observedGeneration: 1 },
+    } as any;
+
+    const item = getWorkloadDiagnostics(replicaSet, []).find(
+      diagnostic => diagnostic.id === 'workload-replicas-unavailable'
+    );
+
+    expect(item?.title).toBe('ReplicaSet has unavailable replicas');
+    expect(item?.details).toEqual(['Desired: 2', 'Ready: 0']);
+  });
+
+  it('does not warn when all replicas are ready and the kind has no availableReplicas', () => {
+    // LeaderWorkerSet status reports readyReplicas but has no availableReplicas field.
+    const leaderWorkerSet = {
+      kind: 'LeaderWorkerSet',
+      metadata: { name: 'lws', namespace: 'default' },
+      spec: { replicas: 2 },
+      status: { replicas: 2, readyReplicas: 2, updatedReplicas: 2 },
+    } as any;
+
+    expect(
+      getWorkloadDiagnostics(leaderWorkerSet, []).find(
+        diagnostic => diagnostic.id === 'workload-replicas-unavailable'
+      )
+    ).toBeUndefined();
+  });
+
   it('surfaces ReplicaFailure=True controller condition when ReplicaSet is blocked by quota with no pods', () => {
     const replicaSet = {
       kind: 'ReplicaSet',
@@ -330,4 +363,74 @@ describe('diagnostics helpers', () => {
       }
     }
   );
+
+  it('handles SchedulingGated pods as info rather than critical failure', () => {
+    const pod = makePod({
+      getDetailedStatus: () => ({
+        reason: 'Pending',
+        message: '',
+        readyContainers: 0,
+        totalContainers: 1,
+        restarts: 0,
+      }),
+      spec: {
+        schedulingGates: [{ name: 'example.com/gate-1' }, { name: 'example.com/gate-2' }],
+      },
+      status: {
+        phase: 'Pending',
+        containerStatuses: [],
+        conditions: [
+          {
+            type: 'PodScheduled',
+            status: 'False',
+            reason: 'SchedulingGated',
+            message: 'Scheduling is blocked due to non-empty scheduling gates',
+          },
+        ],
+      },
+    });
+
+    const diagnostics = getPodDiagnostics(pod);
+
+    // PodScheduled condition must not be flagged as a critical failed condition
+    expect(diagnostics.some(item => item.id === 'condition-PodScheduled')).toBe(false);
+
+    const statusDiag = diagnostics.find(item => item.id === 'pod-status');
+    expect(statusDiag).toBeDefined();
+    expect(statusDiag?.severity).toBe('info');
+    expect(statusDiag?.title).toBe('Pod status: SchedulingGated');
+    expect(statusDiag?.message).toContain('Waiting for scheduling gates to be removed.');
+    expect(statusDiag?.details).toContain(
+      'Scheduling gates: example.com/gate-1, example.com/gate-2'
+    );
+  });
+
+  it('aggregates SchedulingGated pods under info severity in workload diagnostics', () => {
+    const workload = {
+      kind: 'Deployment',
+      metadata: { name: 'app', namespace: 'default' },
+      spec: { replicas: 2 },
+      status: { replicas: 2, availableReplicas: 0, readyReplicas: 0 },
+    } as any;
+
+    const gatedPod1 = makePod({
+      status: {
+        phase: 'Pending',
+        conditions: [{ type: 'PodScheduled', status: 'False', reason: 'SchedulingGated' }],
+      },
+    });
+    const gatedPod2 = makePod({
+      status: {
+        phase: 'Pending',
+        conditions: [{ type: 'PodScheduled', status: 'False', reason: 'SchedulingGated' }],
+      },
+    });
+
+    const diagnostics = getWorkloadDiagnostics(workload, [gatedPod1, gatedPod2]);
+    const gatedDiag = diagnostics.find(item => item.id === 'workload-pods-SchedulingGated');
+    expect(gatedDiag).toBeDefined();
+    expect(gatedDiag?.severity).toBe('info');
+    expect(gatedDiag?.title).toBe('2 pods are waiting for scheduling gates');
+    expect(gatedDiag?.message).toBe('Waiting for scheduling gates to be removed.');
+  });
 });

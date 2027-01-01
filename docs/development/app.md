@@ -24,6 +24,13 @@ npm run app:build
 
 This command builds the frontend, sets up plugins, and compiles the Electron app into a distributable package.
 
+Makefile packaging targets also rebuild the frontend before preparing the app,
+even when `frontend/build` already exists.
+
+Backend compiler/linker settings are inherited by desktop packaging. For an
+unstripped backend, set `GOFLAGS='-ldflags='` when running the packaging command. See
+[backend compiler flags and debugging information](./backend.md#compiler-flags-and-debugging-information).
+
 To build without creating installers (faster for development):
 
 ```bash
@@ -72,6 +79,18 @@ npm run app:format
 
 ## Test
 
+On Linux or macOS, run build dependency regression tests from the repository
+root with `node --test tools/build-dependencies.test.js`. These tests require
+Bash, GNU Make, Node.js, Go, and a C compiler on `PATH`. The dash-specific
+interrupted-build cleanup regression is skipped when `/bin/dash` is unavailable
+and runs on Linux CI; native Windows is not
+supported by the full suite. The portable entrypoint and artifact-verification
+subset also runs on native Windows:
+
+```bash
+node --test --test-name-pattern="native build entrypoints" tools/build-dependencies.test.js
+```
+
 Run unit tests:
 
 ```bash
@@ -100,7 +119,7 @@ npm run app:tsc
 
 ## Translations (i18n)
 
-The app uses [i18next](https://www.i18next.com/) for translations. Translation keys are extracted from `app/electron/main.ts` using i18next-parser.
+The app uses [i18next](https://www.i18next.com/) for translations. Translation keys are extracted using i18next-cli with `app/electron/i18next-extract.config.ts`.
 
 To regenerate translation files after changing translatable strings:
 
@@ -142,6 +161,12 @@ source revision used to assemble the package:
 | ------------------------- | --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
 | `HEADLAMP_BUILD_MANIFEST` | `app/app-build-manifest.json`     | Path to the JSON build manifest. The checked-in default configures both Electron packaging and generated frontend metadata.          |
 | `HEADLAMP_SOURCE_COMMIT`  | Current Git revision or `unknown` | Source revision written to `REACT_APP_HEADLAMP_GIT_VERSION`. Set this when building from packaged source without its Git repository. |
+| `HEADLAMP_WINDOWS_SIGNER` | None                              | Absolute path to a CommonJS module that signs the Windows executables, used instead of the built-in ESRP signing.                    |
+
+The `HEADLAMP_WINDOWS_SIGNER` module must export a `sign(filePath)` function that
+signs the file in place; it can be async. Electron Builder calls it for each `.exe`
+file: those packed into the installer, then the uninstaller and the installer itself.
+Packaging stops if it throws. MSI installers are not signed.
 
 The manifest's `product.productName` and `product.version` fields configure the
 identity displayed by the frontend as well as the packaged desktop app.
@@ -150,9 +175,25 @@ macOS copyright attribution, and Linux vendor. Set `platforms.linux.maintainer`
 separately to a package contact in `Name <email>` form. Missing or empty fields
 retain the values from `app/package.json`.
 
+`product.backendAppName` optionally sets the backend's `--app-name` independently
+of the Electron display name. It is used in Kubernetes user agents, backend
+`--version` output, and backend-served HTML/SPA page titles (including headless
+browser mode). It does not change the Electron app name or profile directories.
+Omitting it preserves the Electron app name. When present it must contain a
+non-space character and only printable ASCII; invalid values stop Electron
+packaging and runtime manifest loading.
+
 `product.trayIcon` optionally selects a system tray icon using a path relative
 to the packaged resources directory. Declare the same file in `resources` so
 Electron Builder copies it into the package.
+
+`product.releaseRepository` sets the public GitHub repository, in `owner/name`
+form, whose releases are used for update checks and release notes. Omitting it
+uses Headlamp's releases, so a product with its own version numbers must either
+set it or turn update checks off with a top-level `"checkForUpdates": false`. Tag
+each release `v<version>` to match `product.version`; prereleases are never
+offered as updates. Invalid values stop Electron packaging and runtime manifest
+loading.
 
 `product.errorReporting` optionally configures the generic error page's crash
 report action. Set `githubIssueUrl` to the full GitHub issue creation URL;
@@ -170,6 +211,7 @@ For example:
     "companyName": "Example Company",
     "version": "1.2.3",
     "trayIcon": "assets/example-tray.png",
+    "releaseRepository": "example/product",
     "errorReporting": {
       "githubIssueUrl": "https://github.com/example/product/issues/new?labels=bug",
       "buttonLabel": "Contact support"
@@ -222,6 +264,61 @@ containing both a single quote and a backtick when they additionally contain
 either a double quote or a literal backslash-`n`/backslash-`r` sequence, because
 no dotenv quote delimiter can represent them without changing the value.
 
+### GitHub browser authentication
+
+Desktop products can optionally configure a GitHub App client for browser sign-in
+and token refresh by trusted product plugins. Standard Headlamp builds omit this
+configuration and do not provide a GitHub sign-in service.
+
+```json
+{
+  "githubOAuth": {
+    "clientId": "example-client-id",
+    "clientSecret": "example-public-client-credential"
+  },
+  "runCommands": [
+    {
+      "environment": "production",
+      "pluginLocation": "shipped",
+      "plugins": [{ "bundleName": "example-plugin", "packageName": "@example/plugin" }],
+      "commands": [],
+      "githubOAuth": true
+    }
+  ]
+}
+```
+
+Both client fields must be 1–256 characters using letters, digits, `.`, `_`, or
+`-`. The client credential ships with the native application and is extractable;
+`clientSecret` is GitHub's field name, not a promise of confidentiality. Do not
+reuse a credential whose confidentiality is required by another service.
+User access and refresh tokens remain confidential and must not be logged.
+
+Register the product's `<protocol-scheme>://oauth/callback` redirect with the
+GitHub App. Electron development builds instead use the historical
+`http://localhost:48321/oauth/callback` redirect and listen only on
+`127.0.0.1:48321`; packaged builds do not open that loopback server. Enable
+expiring user access tokens for the GitHub App: this integration requires an
+access token, refresh token, and positive expiry. A non-expiring token response
+is rejected with a configuration diagnostic.
+
+Authorization uses single-use state and per-flow S256 PKCE. The verifier stays
+in the main process until code exchange. Sign-in waits up to ten minutes for a
+callback; token requests time out after thirty seconds. A new sign-in replaces
+an older pending flow, while overlapping browser-launch requests are rejected.
+Navigation, window close, and capability revocation prevent stale token delivery.
+Pending state is not persisted, so restarting the app requires a new sign-in.
+
+Each plugin needs an explicit `githubOAuth: true` grant for its exact package,
+bundle, inventory, and runtime environment. Only `shipped` and `development`
+inventories can receive this grant; `user` inventory grants are rejected.
+For Electron development, declare a separate `environment: "development"` policy.
+An OAuth-only policy uses `commands: []`; it does not authorize command execution.
+
+See the [private plugin OAuth API](./plugins/command-capabilities.md#private-github-oauth)
+for the injected facade and compatibility requirements. The host does not change
+token persistence; the plugin continues to own its scoped secure-storage entry.
+
 ### Build manifest resources
 
 The `resources` field appends common or platform-specific files and directories
@@ -234,7 +331,7 @@ from the directory containing the selected manifest:
     "common": [{ "from": "./shared", "to": "shared" }],
     "linux": [{ "from": "./tools/linux", "to": "tools" }],
     "mac": [{ "from": "./tools/mac", "to": "tools", "filter": ["**/*"] }],
-    "win": [{ "from": "./tools/windows.exe", "to": "tools/tool.exe" }]
+    "win": [{ "from": "./tools/windows", "to": "tools", "filter": ["tool.exe"] }]
   }
 }
 ```
@@ -243,6 +340,10 @@ Only `common`, `linux`, `mac`, and `win` resource groups are supported. Each
 group must be an array of objects with a `from` string and optional `to` string
 or `filter` string array. Invalid resource configuration stops packaging before
 Electron Builder runs.
+
+List a Windows executable through its directory, as above. Electron Builder does not
+sign files listed individually, so packaging stops if signing is configured and an
+executable is listed that way.
 
 For example, from the repository root:
 
@@ -272,6 +373,21 @@ The optional `platforms` array accepts `linux`, `mac`, and `win`. An entry witho
 `platforms` applies to every package. Verification stops packaging when a file
 is missing, escapes the resources directory, is a directory or symbolic link,
 or does not match its declared digest.
+
+#### Command environment callback
+
+A custom application can set `commandEnvironment` to the resource-relative path
+of a CommonJS module, for example `runtime/environment.cjs`. The module exports
+`configureEnvironment(environment, manifest, resourcesDirectory)` and returns an
+environment object synchronously. Headlamp calls it after login-shell setup for
+plugin commands and managed proxies. Without it, environment behavior is unchanged.
+
+This is trusted application code, not a plugin API. The module must remain within
+app resources and outside `.plugins`; development builds load it from `app/resources`.
+The product must package the module using `resources`. Callback errors prevent
+command execution instead of silently reverting to a different environment.
+Existing command authorization, consent, and plugin PATH filtering still apply.
+Products own any tool selection or verification policy implemented by the callback.
 
 ## Development workflow
 

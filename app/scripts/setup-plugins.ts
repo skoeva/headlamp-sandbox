@@ -14,7 +14,6 @@
  * limitations under the License.
  */
 
-import { globSync } from 'glob';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import https from 'node:https';
@@ -23,7 +22,6 @@ import path from 'node:path';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import zlib from 'node:zlib';
 import * as tar from 'tar';
 import {
   type BuildManifest,
@@ -314,45 +312,40 @@ export async function extractArchive(
   console.log('Extracting archive', archivePath, 'to', temporaryFolder, '...');
   let entryCount = 0;
   let extractedBytes = 0;
-  let extractionError: Error | undefined;
-  const extractor = tar.x({
-    C: temporaryFolder,
+  // Throwing from these checks stops the extraction. tar 8 rejects only after the writes it
+  // started finish, so the caller can remove the temporary folder right away.
+  await tar.extract({
+    file: archivePath,
+    cwd: temporaryFolder,
     filter: (_entryPath, entry) => {
-      const entryType = 'type' in entry ? entry.type : 'File';
-      if (!['File', 'OldFile', 'Directory'].includes(entryType)) {
-        extractionError = new Error(
-          `Plugin archive contains unsupported link or entry type: ${entryType}`
-        );
-        return false;
+      if (!['File', 'OldFile', 'Directory'].includes(entry.type)) {
+        throw new Error(`Plugin archive contains unsupported link or entry type: ${entry.type}`);
       }
       return true;
     },
-    onReadEntry: entry => {
+    onEntry: entry => {
       entryCount += 1;
       // node-tar reads exactly `size` bytes per entry, so the header value bounds real output.
       extractedBytes += entry.size;
       if (entryCount > limits.maxEntries) {
-        extractionError = new Error(`Plugin archive exceeds entry limit of ${limits.maxEntries}`);
-      } else if (extractedBytes > limits.maxBytes) {
-        extractionError = new Error(
-          `Plugin archive exceeds extraction size limit of ${limits.maxBytes}`
-        );
+        throw new Error(`Plugin archive exceeds entry limit of ${limits.maxEntries}`);
       }
-      if (extractionError) {
-        extractor.abort(extractionError);
+      if (extractedBytes > limits.maxBytes) {
+        throw new Error(`Plugin archive exceeds extraction size limit of ${limits.maxBytes}`);
       }
     },
   });
-  await pipeline(fs.createReadStream(archivePath), zlib.createGunzip(), extractor);
-  if (extractionError) throw extractionError;
 
   const pluginFolder = path.join(pluginRoot, name);
   fs.mkdirSync(pluginFolder, { recursive: true });
 
-  const mainLocations = globSync(path.join(temporaryFolder, '*', 'main.js').replace(/\\/g, '/'));
-  const mainLocation = mainLocations[0];
+  const mainLocation = fs
+    .readdirSync(temporaryFolder)
+    .filter(folder => !folder.startsWith('.'))
+    .map(folder => path.join(temporaryFolder, folder, 'main.js'))
+    .find(location => fs.existsSync(location));
   let packageFolder: string;
-  if (mainLocation && fs.existsSync(mainLocation)) {
+  if (mainLocation) {
     packageFolder = path.dirname(mainLocation);
     copyExtractedRegularFile(mainLocation, path.join(pluginFolder, 'main.js'), temporaryFolder);
     copyExtractedRegularFile(

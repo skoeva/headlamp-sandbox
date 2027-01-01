@@ -17,6 +17,7 @@
 import { useTranslation } from 'react-i18next';
 import PDB from '../../lib/k8s/podDisruptionBudget';
 import ResourceListView from '../common/Resource/ResourceListView';
+import { isPDBStatusCurrent } from './status';
 
 export default function PDBList() {
   const { t } = useTranslation(['glossary', 'translation']);
@@ -33,19 +34,23 @@ export default function PDBList() {
           id: 'minAvailable',
           label: t('translation|Min Available'),
           gridTemplate: 'min-content',
-          getValue: (item: PDB) => item.spec.minAvailable ?? t('translation|N/A'),
+          getValue: (item: PDB) => item.spec?.minAvailable ?? t('translation|N/A'),
         },
         {
           id: 'maxUnavailable',
           label: t('translation|Max Unavailable'),
           gridTemplate: 'min-content',
-          getValue: (item: PDB) => item.spec.maxUnavailable ?? t('translation|N/A'),
+          getValue: (item: PDB) => item.spec?.maxUnavailable ?? t('translation|N/A'),
         },
         {
           id: 'allowedDisruptions',
           label: t('translation|Allowed Disruptions'),
           gridTemplate: 'min-content',
-          getValue: (item: PDB) => item.status.disruptionsAllowed ?? t('translation|N/A'),
+          getValue: (item: PDB) => {
+            const allowed = item.status?.disruptionsAllowed;
+            if (allowed === undefined) return t('translation|N/A');
+            return isPDBStatusCurrent(item) ? allowed : t('translation|Pending');
+          },
         },
         'labels',
         'age',

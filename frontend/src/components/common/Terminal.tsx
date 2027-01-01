@@ -14,7 +14,6 @@
  * limitations under the License.
  */
 
-import '@xterm/xterm/css/xterm.css';
 import { Icon } from '@iconify/react';
 import Box from '@mui/material/Box';
 import { DialogProps } from '@mui/material/Dialog';
@@ -28,8 +27,8 @@ import MenuItem from '@mui/material/MenuItem';
 import Select from '@mui/material/Select';
 import { useTheme } from '@mui/material/styles';
 import useMediaQuery from '@mui/material/useMediaQuery';
-import { FitAddon } from '@xterm/addon-fit';
-import { Terminal as XTerminal } from '@xterm/xterm';
+import type { FitAddon } from '@xterm/addon-fit';
+import type { Terminal as XTerminal } from '@xterm/xterm';
 import _ from 'lodash';
 import React, { useState } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -37,10 +36,21 @@ import { isElectron } from '../../helpers/isElectron';
 import { getDefaultContainer, resolveContainerName } from '../../helpers/podContainer';
 import Pod from '../../lib/k8s/pod';
 import { Dialog } from './Dialog';
+import {
+  getLoadedXtermCore,
+  loadXtermCore,
+  useXtermLoadErrorHandler,
+  XtermCoreModules,
+} from './loadXterm';
 import { getXtermTheme } from './xtermTheme';
 
-const decoder = new TextDecoder('utf-8');
 const encoder = new TextEncoder();
+
+/**
+ * How often an open terminal socket sends a keepalive frame. Matches the
+ * multiplexer's heartbeat interval in the backend.
+ */
+const KEEPALIVE_INTERVAL = 30 * 1000;
 
 enum Channel {
   StdIn = 0,
@@ -76,6 +86,8 @@ export default function Terminal(props: TerminalProps) {
   const execOrAttachRef = React.useRef<execReturn | null>(null);
   const fitAddonRef = React.useRef<FitAddon | null>(null);
   const xtermRef = React.useRef<XTerminalConnected | null>(null);
+  // One streaming decoder per channel of the current connection.
+  const decodersRef = React.useRef<Partial<Record<Channel, TextDecoder>>>({});
   const [shells, setShells] = React.useState({
     available: getAvailableShells(),
     currentIdx: 0,
@@ -87,8 +99,11 @@ export default function Terminal(props: TerminalProps) {
     canPaste: boolean;
   } | null>(null);
   const { t } = useTranslation(['translation', 'glossary']);
+  const onXtermLoadError = useXtermLoadErrorHandler();
   const muiTheme = useTheme();
   const xtermTheme = React.useMemo(() => getXtermTheme(muiTheme), [muiTheme]);
+  const xtermThemeRef = React.useRef(xtermTheme);
+  xtermThemeRef.current = xtermTheme;
   const isMobile = useMediaQuery(muiTheme.breakpoints.down('sm'));
   const isDesktopApp = isElectron();
 
@@ -121,7 +136,7 @@ export default function Terminal(props: TerminalProps) {
     });
 
     xterm.onResize(size => {
-      send(4, `{"Width":${size.cols},"Height":${size.rows}}`);
+      sendResize(size.cols, size.rows);
     });
 
     // Allow copy/paste in terminal
@@ -179,6 +194,10 @@ export default function Terminal(props: TerminalProps) {
     socket.send(buffer);
   }
 
+  function sendResize(cols: number, rows: number) {
+    send(Channel.Resize, `{"Width":${cols},"Height":${rows}}`);
+  }
+
   function onData(xtermc: XTerminalConnected, bytes: ArrayBuffer) {
     if (!execOrAttachRef.current) return;
     const xterm = xtermc.xterm;
@@ -191,15 +210,17 @@ export default function Terminal(props: TerminalProps) {
     // The first byte is discarded because it just identifies whether
     // this data is from stderr, stdout, or stdin.
     const data = bytes.slice(1);
-    let text = decoder.decode(data);
+    // Decode as a stream: a multibyte character can be split across two messages.
+    const decoder = (decodersRef.current[channel] ??= new TextDecoder('utf-8'));
+    let text = decoder.decode(data, { stream: true });
 
     // to check if we are connecting to the socket for the first time
     let firstConnect = false;
-    // Send resize command to server once connection is establised.
+    // Send resize command to server once connection is established.
     if (!xtermc.connected) {
       xterm.clear();
       (async function () {
-        send(4, `{"Width":${xterm.cols},"Height":${xterm.rows}}`);
+        sendResize(xterm.cols, xterm.rows);
       })();
       // On server error, don't set it as connected
       if (channel !== Channel.ServerError) {
@@ -210,6 +231,7 @@ export default function Terminal(props: TerminalProps) {
     }
 
     if (isSuccessfulExitError(channel, text)) {
+      flushOutput(xtermc);
       if (!!onClose) {
         onClose();
       }
@@ -226,9 +248,10 @@ export default function Terminal(props: TerminalProps) {
       return;
     }
     if (isAttach) {
-      // in case of attach if we didn't recieve any data from the process we should notify the user that if any data comes
+      // in case of attach if we didn't receive any data from the process we should notify the user that if any data comes
       // we will be showing it in the terminal
-      if (firstConnect && !text) {
+      // (an empty text can also be the first half of a character, which is output)
+      if (firstConnect && data.byteLength === 0) {
         text =
           t(
             "Any new output for this container's process should be shown below. In case it doesn't show up, press enter…"
@@ -256,7 +279,19 @@ export default function Terminal(props: TerminalProps) {
     return shells.available[shells.currentIdx];
   }
 
+  /** Writes what the stream decoders still hold: a character cut off at the very end of the output. */
+  function flushOutput(xtermc: XTerminalConnected) {
+    for (const channel of [Channel.StdOut, Channel.StdErr, Channel.ServerError]) {
+      const rest = decodersRef.current[channel]?.decode();
+      if (rest) {
+        xtermc.xterm.write(rest);
+      }
+    }
+    decodersRef.current = {};
+  }
+
   function shellConnectFailed(xtermc: XTerminalConnected) {
+    flushOutput(xtermc);
     const xterm = xtermc.xterm;
     const command = getCurrentShellCommand();
     if (isLastShell()) {
@@ -306,60 +341,116 @@ export default function Terminal(props: TerminalProps) {
         execOrAttachRef.current?.cancel();
       }
 
-      const isWindows = ['Windows', 'Win16', 'Win32', 'WinCE'].indexOf(navigator?.platform) >= 0;
-      xtermRef.current = {
-        xterm: new XTerminal({
-          cursorBlink: true,
-          cursorStyle: 'underline',
-          scrollback: 10000,
-          rows: 30, // initial rows before fit
-          windowsMode: isWindows,
-          allowProposedApi: true,
-          theme: xtermTheme,
-        }),
-        connected: false,
-        reconnectOnEnter: false,
-      };
-
-      fitAddonRef.current = new FitAddon();
-      xtermRef.current.xterm.loadAddon(fitAddonRef.current);
-
-      (async function () {
-        if (isAttach) {
-          xtermRef?.current?.xterm.writeln(
-            t('Trying to attach to the container {{ container }}…', { container }) + '\n'
-          );
-
-          execOrAttachRef.current = await item.attach(
-            container,
-            items => onData(xtermRef.current!, items),
-            { failCb: () => shellConnectFailed(xtermRef.current!) }
-          );
-        } else {
-          const command = getCurrentShellCommand();
-
-          xtermRef?.current?.xterm.writeln(t('Trying to run "{{command}}"…', { command }) + '\n');
-
-          execOrAttachRef.current = await item.exec(
-            container,
-            items => onData(xtermRef.current!, items),
-            { command: [command], failCb: () => shellConnectFailed(xtermRef.current!) }
-          );
-        }
-        setupTerminal(terminalContainerRef, xtermRef.current!.xterm, fitAddonRef.current!);
-      })();
+      // cancel() can't stop a connection that is still being set up, so once this connection is
+      // replaced or closed, ignore whatever it still sends.
+      let isReplaced = false;
+      let resizeAttached = false;
+      let keepAlive: ReturnType<typeof setInterval> | undefined;
 
       const handler = () => {
-        fitAddonRef.current!.fit();
+        fitAddonRef.current?.fit();
       };
 
-      window.addEventListener('resize', handler);
+      const startTerminal = ({ Terminal: XTerminal, FitAddon }: XtermCoreModules) => {
+        if (isReplaced) {
+          return;
+        }
+
+        const isWindows = ['Windows', 'Win16', 'Win32', 'WinCE'].indexOf(navigator?.platform) >= 0;
+        decodersRef.current = {};
+        xtermRef.current = {
+          xterm: new XTerminal({
+            cursorBlink: true,
+            cursorStyle: 'underline',
+            scrollback: 10000,
+            rows: 30, // initial rows before fit
+            windowsMode: isWindows,
+            allowProposedApi: true,
+            theme: xtermThemeRef.current,
+          }),
+          connected: false,
+          reconnectOnEnter: false,
+        };
+
+        fitAddonRef.current = new FitAddon();
+        xtermRef.current.xterm.loadAddon(fitAddonRef.current);
+
+        window.addEventListener('resize', handler);
+        resizeAttached = true;
+
+        // Proxies and load balancers in front of Headlamp may close a WebSocket
+        // that stays quiet for too long, which kills an idle shell. Browsers
+        // can't send ping frames, so periodically re-send the current terminal
+        // size instead. The API server treats an unchanged size as a no-op.
+        keepAlive = setInterval(() => {
+          const xterm = xtermRef.current?.xterm;
+          if (xterm) {
+            sendResize(xterm.cols, xterm.rows);
+          }
+        }, KEEPALIVE_INTERVAL);
+
+        const onOutput = (items: ArrayBuffer) => {
+          if (!isReplaced) {
+            onData(xtermRef.current!, items);
+          }
+        };
+        const onFail = () => {
+          if (!isReplaced) {
+            shellConnectFailed(xtermRef.current!);
+          }
+        };
+
+        (async function () {
+          let stream: execReturn;
+          if (isAttach) {
+            xtermRef?.current?.xterm.writeln(
+              t('Trying to attach to the container {{ container }}…', { container }) + '\n'
+            );
+
+            stream = await item.attach(container, onOutput, { failCb: onFail });
+          } else {
+            const command = getCurrentShellCommand();
+
+            xtermRef?.current?.xterm.writeln(t('Trying to run "{{command}}"…', { command }) + '\n');
+
+            stream = await item.exec(container, onOutput, {
+              command: [command],
+              failCb: onFail,
+            });
+          }
+
+          if (isReplaced) {
+            stream?.cancel();
+            return;
+          }
+
+          execOrAttachRef.current = stream;
+          setupTerminal(terminalContainerRef, xtermRef.current!.xterm, fitAddonRef.current!);
+        })();
+      };
+
+      const loaded = getLoadedXtermCore();
+      if (loaded) {
+        startTerminal(loaded);
+      } else {
+        loadXtermCore().then(startTerminal, error => {
+          if (!isReplaced) {
+            onXtermLoadError(error);
+          }
+        });
+      }
 
       return function cleanup() {
+        if (keepAlive !== undefined) {
+          clearInterval(keepAlive);
+        }
+        isReplaced = true;
         xtermRef.current?.xterm.dispose();
         execOrAttachRef.current?.cancel();
         execOrAttachRef.current = null;
-        window.removeEventListener('resize', handler);
+        if (resizeAttached) {
+          window.removeEventListener('resize', handler);
+        }
       };
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -532,7 +623,7 @@ export default function Terminal(props: TerminalProps) {
                 {t('glossary|Containers')}
               </MenuItem>
             )}
-            {item?.spec?.containers.map(({ name }) => (
+            {item?.spec?.containers?.map(({ name }) => (
               <MenuItem value={name} key={name}>
                 {name}
               </MenuItem>
@@ -572,7 +663,7 @@ export default function Terminal(props: TerminalProps) {
       >
         <div
           id="xterm-container"
-          ref={x => setTerminalContainerRef(x)}
+          ref={setTerminalContainerRef}
           onContextMenu={isDesktopApp ? handleContextMenu : undefined}
           style={{
             flex: 1,

@@ -1,4 +1,19 @@
 #!/bin/sh
+
+# Copyright 2025 The Kubernetes Authors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 # A humble test of the plugins/examples
 
 set -e
@@ -41,7 +56,11 @@ for dir in */; do
   # keeps the local tarball out of the example's dependency declarations.
   # Keep package-lock enabled so npm does not re-resolve pinned transitive
   # dependencies while installing the tarball.
-  set -- "$@" "cd '$dir' && npm ci && npm install --no-save \"\$TARBALL\" && npm run lint && npm run format && npm run build && npm run tsc"
+  tests=
+  if [ "$dir" = "change-logo" ] || [ "$dir" = "pod-counter" ]; then
+    tests=" && CI=true npm run test"
+  fi
+  set -- "$@" "cd '$dir' && npm ci && npm install --no-save \"\$TARBALL\" && npm run lint && npm run format && npm run build && npm run tsc$tests"
 done
 
 [ -n "$names" ] || { echo "Error: no example directories found in $(pwd)" >&2; exit 1; }

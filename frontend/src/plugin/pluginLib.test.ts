@@ -14,11 +14,25 @@
  * limitations under the License.
  */
 
-import './index'; // this import will init window.pluginLib
-import { describe, expect, it } from 'vitest';
+import { loader } from '@monaco-editor/react';
+import { describe, expect, it, vi } from 'vitest';
+import { loadMonacoEditorForPlugins, loadMuiLabForPlugins } from './index'; // this import will init window.pluginLib
 
 describe('pluginLib variable', () => {
   it('should stay the same for plugin compatibility', async () => {
+    // Plugins that use MonacoEditor or MuiLab get them loaded before they run.
+    const initSpy = vi
+      .spyOn(loader, 'init')
+      .mockResolvedValue({ editor: {} } as unknown as Awaited<ReturnType<typeof loader.init>>);
+    try {
+      await Promise.all([
+        loadMonacoEditorForPlugins(['pluginLib.MonacoEditor'], Date.now() + 30000),
+        loadMuiLabForPlugins(['pluginLib.MuiLab'], Date.now() + 30000),
+      ]);
+    } finally {
+      initSpy.mockRestore();
+    }
+
     const externalLibs = [
       'Iconify',
       'Lodash',
@@ -45,11 +59,26 @@ describe('pluginLib variable', () => {
     await expect(window.pluginLib).toMatchFileSnapshot('__snapshots__/pluginLib.snapshot');
   });
 
+  it('does not expose private rejected-import rollback to plugins', () => {
+    expect(window.pluginLib.stateless).not.toHaveProperty('removeStatelessClusterKubeconfigRow');
+  });
+
   it('should not expose queryClient to plugins', () => {
     // queryClient is an internal singleton that plugins must not access directly.
     // Exposing it lets plugins invalidate or mutate queries belonging to other
     // plugins or to Headlamp core, breaking isolation and causing subtle bugs.
     // It's an implementation detail of our pluginLib that plugins must not rely on.
     expect(window.pluginLib).not.toHaveProperty('queryClient');
+  });
+
+  it('does not allow plugins to intercept pre-open registration', () => {
+    const windowDescriptor = Object.getOwnPropertyDescriptor(window, 'pluginLib');
+    const registrationDescriptor = Object.getOwnPropertyDescriptor(
+      window.pluginLib,
+      'registerClusterProviderPreOpen'
+    );
+
+    expect(windowDescriptor).toMatchObject({ configurable: false, writable: false });
+    expect(registrationDescriptor).toMatchObject({ configurable: false, writable: false });
   });
 });

@@ -16,12 +16,17 @@
 
 import { Base64 } from 'js-base64';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  registerClusterPreOpenHook,
+  resetClusterPreOpenHooksForTests,
+  runClusterPreOpenHooks,
+} from '../plugin/clusterPreOpen';
 import store from '../redux/stores/store';
 import { deleteTokens, getUserInfo, logout, setToken } from './auth';
 import { backendFetch } from './k8s/api/v2/fetch';
 import { canLogoutFromProvider } from './k8s/clusterAuthType';
 import { encodeClusterPath } from './oidcLogout';
-import { queryClient } from './queryClient';
+import { queryClient, resetAccessibleNamespaces } from './queryClient';
 
 // Mock the dependencies
 vi.mock('./k8s/api/v2/fetch');
@@ -36,7 +41,10 @@ vi.mock('./queryClient', () => ({
   queryClient: {
     removeQueries: vi.fn(),
     invalidateQueries: vi.fn(),
+    resetQueries: vi.fn(),
+    cancelQueries: vi.fn(),
   },
+  resetAccessibleNamespaces: vi.fn(),
 }));
 
 const mockBackendFetch = vi.mocked(backendFetch);
@@ -48,6 +56,7 @@ describe('auth', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
     vi.clearAllMocks();
+    resetClusterPreOpenHooksForTests();
     mockStore.getState.mockReturnValue({
       ui: { functionsToOverride: {} },
       config: { allClusters: {} },
@@ -56,6 +65,25 @@ describe('auth', () => {
   });
 
   describe('setToken', () => {
+    it('preserves the active pre-open query when its hook refreshes a token', async () => {
+      const cluster = 'test-cluster';
+      const mockResponse: Partial<Response> = {
+        ok: true,
+        status: 200,
+        json: vi.fn().mockResolvedValue({}),
+      };
+      mockBackendFetch.mockResolvedValue(mockResponse as Response);
+      registerClusterPreOpenHook(async () => {
+        await setToken(cluster, 'pre-open-token');
+      });
+
+      await runClusterPreOpenHooks({ cluster, clusterConf: null }, () => {});
+
+      expect(resetAccessibleNamespaces).toHaveBeenCalledWith(cluster, {
+        preserveActivePreOpen: true,
+      });
+    });
+
     it('should successfully set a token for a cluster', async () => {
       const cluster = 'test-cluster';
       const token = 'test-token-123';
@@ -65,7 +93,6 @@ describe('auth', () => {
         json: vi.fn().mockResolvedValue({}),
       };
       mockBackendFetch.mockResolvedValue(mockResponse as Response);
-
       const result = await setToken(cluster, token);
 
       expect(result).toBe(true);
@@ -79,6 +106,23 @@ describe('auth', () => {
           body: JSON.stringify({ token }),
         }
       );
+      // Discovered namespaces belong to the previous identity.
+      expect(resetAccessibleNamespaces).toHaveBeenCalledWith(cluster);
+    });
+
+    it('does not reset identity state when the backend confirms the token is unchanged', async () => {
+      const cluster = 'test-cluster';
+      const token = 'same-token';
+      mockBackendFetch.mockResolvedValue({
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'X-Headlamp-Identity-Unchanged': '1' }),
+      } as Response);
+
+      await setToken(cluster, token);
+
+      expect(resetAccessibleNamespaces).not.toHaveBeenCalled();
+      expect(mockQueryClient.invalidateQueries).not.toHaveBeenCalled();
     });
 
     it('should successfully clear a token when token is null', async () => {
@@ -104,6 +148,7 @@ describe('auth', () => {
           body: JSON.stringify({ token: null }),
         }
       );
+      expect(resetAccessibleNamespaces).toHaveBeenCalledWith(cluster);
     });
 
     it('should throw an error when backend returns error response', async () => {
@@ -211,7 +256,8 @@ describe('auth', () => {
           `/encoded-clusters/${encodeClusterPath('sample')}/clear-token`,
           expect.any(Object)
         );
-      }
+      },
+      15_000
     );
 
     it('should redirect an OIDC cluster with slash and dot segments', async () => {

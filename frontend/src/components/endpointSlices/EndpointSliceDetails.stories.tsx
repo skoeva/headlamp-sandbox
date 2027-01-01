@@ -93,11 +93,34 @@ Default.parameters = {
                     apiVersion: 'v1',
                   },
                 },
+                {
+                  addresses: ['127.0.0.3'],
+                  nodeName: 'mynode',
+                  conditions: {
+                    ready: false,
+                    serving: false,
+                    terminating: true,
+                  },
+                  targetRef: {
+                    kind: 'Pod',
+                    namespace: 'MyNamespace',
+                    name: 'mypod-2',
+                    uid: 'phony-pod-2',
+                    resourceVersion: '1',
+                    apiVersion: 'v1',
+                  },
+                },
               ],
               ports: [
                 {
                   name: 'myport',
                   port: 8080,
+                  protocol: 'TCP',
+                  appProtocol: 'kubernetes.io/h2c',
+                },
+                {
+                  name: 'metrics',
+                  port: 9090,
                   protocol: 'TCP',
                 },
               ],

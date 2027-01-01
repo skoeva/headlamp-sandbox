@@ -1,3 +1,19 @@
+/*
+Copyright 2025 The Kubernetes Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
 package telemetry
 
 import (
@@ -31,6 +47,18 @@ type Metrics struct {
 	ErrorCounter metric.Int64Counter
 	// KubeconfigRefreshCounter tracks the number of kubeconfig refresh operations
 	KubeconfigRefreshCounter metric.Int64Counter
+	// DynamicDestinationDenials counts dynamic cluster upstreams rejected by
+	// the destination policy, by reason.
+	DynamicDestinationDenials metric.Int64Counter
+	// DynamicOwnerAuthFailures counts shared stateless requests whose owner
+	// could not be authenticated, by reason.
+	DynamicOwnerAuthFailures metric.Int64Counter
+
+	cacheHits          metric.Int64Counter
+	cacheMisses        metric.Int64Counter
+	cacheStores        metric.Int64Counter
+	cacheEvictions     metric.Int64Counter
+	cacheInvalidations metric.Int64Counter
 }
 
 // NewMetrics creates and registers a set of common application metrics.
@@ -47,6 +75,10 @@ func NewMetrics() (*Metrics, error) {
 	}
 
 	if err := initApplicationMetrics(meter, metrics); err != nil {
+		return nil, err
+	}
+
+	if err := initCacheMetrics(meter, metrics); err != nil {
 		return nil, err
 	}
 
@@ -121,6 +153,45 @@ func initApplicationMetrics(meter metric.Meter, metrics *Metrics) error {
 		return err
 	}
 
+	metrics.DynamicDestinationDenials, err = meter.Int64Counter(
+		"headlamp.dynamic_cluster.destination_denials",
+		metric.WithDescription("Dynamic cluster upstreams rejected by the destination policy"),
+	)
+	if err != nil {
+		return err
+	}
+
+	metrics.DynamicOwnerAuthFailures, err = meter.Int64Counter(
+		"headlamp.dynamic_cluster.owner_auth_failures",
+		metric.WithDescription("Shared stateless requests whose owner could not be authenticated"),
+	)
+	if err != nil {
+		return err
+	}
+
+	return nil
+}
+
+// initCacheMetrics registers counters for Kubernetes API responses only.
+func initCacheMetrics(meter metric.Meter, metrics *Metrics) error {
+	for _, counter := range []struct {
+		target            *metric.Int64Counter
+		name, description string
+	}{
+		{&metrics.cacheHits, "headlamp.cache.hit_count", "Cached Kubernetes responses served successfully"},
+		{&metrics.cacheMisses, "headlamp.cache.miss_count", "Cache lookups forwarded to the Kubernetes API"},
+		{&metrics.cacheStores, "headlamp.cache.store_count", "Kubernetes responses stored in the cache"},
+		{&metrics.cacheEvictions, "headlamp.cache.eviction_count", "Kubernetes responses removed by TTL cleanup"},
+		{&metrics.cacheInvalidations, "headlamp.cache.invalidation_count", "Watch events matching live cache entries"},
+	} {
+		instrument, err := meter.Int64Counter(counter.name, metric.WithDescription(counter.description))
+		if err != nil {
+			return err
+		}
+
+		*counter.target = instrument
+	}
+
 	return nil
 }
 
@@ -176,7 +247,7 @@ func newResponseWriter(w http.ResponseWriter) *responseWriter {
 
 // WriteHeader overrides the http.ResponseWriter WriteHeader method to
 // capture the response status code before delegating to the wrapped ResponseWriter.
-// This method updates the internal statusCode field and then calls ethe wrapped ResponseWriter's WriteHeader method.
+// This method updates the internal statusCode field and then calls the wrapped ResponseWriter's WriteHeader method.
 func (rw *responseWriter) WriteHeader(code int) {
 	rw.statusCode = code
 	rw.ResponseWriter.WriteHeader(code)

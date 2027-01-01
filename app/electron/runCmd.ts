@@ -14,6 +14,16 @@
  * limitations under the License.
  */
 
+import {
+  defaultPluginsDir,
+  defaultUserPluginsDir,
+  preparedPluginScriptsPath,
+  preparePluginExecutable,
+  preparePluginScript,
+  removePreparedPluginExecutable,
+  removePreparedPluginScript,
+  verifyPluginInstallationIntegrity,
+} from '@headlamp-k8s/pluginctl/plugin-management';
 import { ChildProcessWithoutNullStreams } from 'child_process';
 import spawn from 'cross-spawn';
 import { BrowserWindow, dialog } from 'electron';
@@ -23,19 +33,11 @@ import fs from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import path from 'path';
 import i18n from './i18next.config';
-import {
-  defaultPluginsDir,
-  defaultUserPluginsDir,
-  PREPARED_PLUGIN_SCRIPTS_PATH,
-  preparePluginExecutable,
-  preparePluginScript,
-  removePreparedPluginExecutable,
-  removePreparedPluginScript,
-  verifyPluginInstallationIntegrity,
-} from './plugin-management';
+import { setupProxyHandlers } from './proxies';
 import { isRunCommandAllowed, RunCommandGrant } from './runCommandPolicy';
 import { isTrustedDocumentUrl } from './secureStorage';
 import { loadSettings, saveSettings, SETTINGS_PATH } from './settings';
+import { sanitizeExecutableEnvironment } from './shellEnv';
 
 /**
  * Data sent from the renderer process when a 'run-command' event is emitted.
@@ -98,6 +100,8 @@ export interface ProductPluginCommandPolicy {
     /** Verified external-tool IDs consumed by this provider. */
     tools: Record<string, string>;
   }>;
+  /** Whether this exact plugin identity may use the product's GitHub OAuth client. */
+  githubOAuth?: boolean;
 }
 
 // Keep these IPC contract interfaces in sync with frontend/src/plugin/commandCapabilities.ts.
@@ -165,6 +169,8 @@ export interface PluginCommandCapability {
   capability: string;
   /** Provider IDs this exact plugin identity may invoke. */
   clusterRegistrationProviders: string[];
+  /** Present and true only when this plugin identity may use GitHub OAuth. */
+  githubOAuth?: boolean;
 }
 
 /** Command capability state retained only by Electron's main process. */
@@ -176,7 +182,7 @@ export interface RegisteredPluginCommandCapability extends ProductPluginCommandP
 type PluginRoots = Record<ProductPluginCommandPolicy['source'], string>;
 
 type RunCmdIpcListeners = {
-  requestPermissionSecrets: () => void;
+  requestPermissionSecrets: (event: IpcMainEvent) => void;
   revokeCapabilities: () => void;
   runCommand: (event: IpcMainEvent, eventData: CommandDataPartial) => Promise<void>;
 };
@@ -380,6 +386,63 @@ export async function verifyPluginCommandPolicies(
   return verifiedPolicies;
 }
 
+/**
+ * Applies an optional app-owned environment callback, never a renderer/plugin supplied module.
+ *
+ * @param environment - Merged process and login-shell environment; the callback receives a copy.
+ * @param manifest - Trusted application build manifest selecting the optional commandEnvironment module.
+ * @param resourcesDirectory - App resources root used to resolve and confine the callback module.
+ * @returns A copy of the callback's environment, or a copy of the input when no module is configured.
+ * @throws When the module is invalid or outside app-owned resources, the callback throws, or its
+ * return value is not a synchronous environment object.
+ */
+export function applyCommandEnvironment(
+  environment: NodeJS.ProcessEnv,
+  manifest: Record<string, unknown>,
+  resourcesDirectory: string
+): NodeJS.ProcessEnv {
+  const modulePath = manifest.commandEnvironment;
+  if (modulePath === undefined) return { ...environment };
+  if (
+    typeof modulePath !== 'string' ||
+    !modulePath.endsWith('.cjs') ||
+    modulePath.includes('\0') ||
+    path.posix.isAbsolute(modulePath) ||
+    path.win32.isAbsolute(modulePath)
+  ) {
+    throw new Error('commandEnvironment must reference a resource-relative CommonJS module');
+  }
+  const root = fs.realpathSync(resourcesDirectory);
+  const candidate = path.resolve(root, modulePath);
+  if (!isPathWithin(root, candidate)) throw new Error('commandEnvironment escapes resources');
+  const canonical = fs.realpathSync(candidate);
+  if (
+    !isPathWithin(root, canonical) ||
+    !fs.statSync(canonical).isFile() ||
+    isPathWithin(path.join(root, '.plugins'), canonical)
+  ) {
+    throw new Error('commandEnvironment must be an app-owned resource');
+  }
+  const { configureEnvironment } = require(canonical);
+  if (typeof configureEnvironment !== 'function') {
+    throw new Error('commandEnvironment must export configureEnvironment');
+  }
+  const result = configureEnvironment({ ...environment }, manifest, root);
+  const resultPrototype =
+    result && typeof result === 'object' ? Object.getPrototypeOf(result) : undefined;
+  if (
+    !result ||
+    typeof result !== 'object' ||
+    Array.isArray(result) ||
+    (resultPrototype !== Object.prototype && resultPrototype !== null) ||
+    typeof result.then === 'function' ||
+    Object.values(result).some(value => typeof value !== 'string')
+  ) {
+    throw new Error('commandEnvironment must return an environment object synchronously');
+  }
+  return { ...result };
+}
+
 /** Returns only values changed by shell initialization. */
 export function environmentOverrides(
   environment: NodeJS.ProcessEnv,
@@ -422,7 +485,7 @@ function confirmCommandDialog(command: string, mainWindow: BrowserWindow): boole
  * @param args - The arguments to the command.
  * @returns true if the user has consented to running the command, false otherwise.
  */
-function checkCommandConsent(
+export function checkCommandConsent(
   command: string,
   args: string[],
   mainWindow: BrowserWindow,
@@ -524,23 +587,7 @@ export function systemCommandEnvironment(
   environment: NodeJS.ProcessEnv,
   pluginRoots: PluginRoots = defaultPluginRoots()
 ): NodeJS.ProcessEnv {
-  const pathKey = Object.keys(environment).find(key => key.toUpperCase() === 'PATH');
-  if (!pathKey || !environment[pathKey]) {
-    return { ...environment };
-  }
-  const roots = Object.values(pluginRoots);
-  return {
-    ...environment,
-    [pathKey]: environment[pathKey]
-      .split(path.delimiter)
-      .filter(
-        directory =>
-          directory !== '' &&
-          path.isAbsolute(directory) &&
-          !roots.some(root => isPathWithin(root, directory))
-      )
-      .join(path.delimiter),
-  };
+  return sanitizeExecutableEnvironment(environment, Object.values(pluginRoots));
 }
 
 /** Resolved plugin executable and the canonical bundle that owns it. */
@@ -630,12 +677,10 @@ const COMMANDS_WITH_CONSENT = {
     'scriptjs minikube/manage-minikube.js',
   ],
   headlamp_ai_assistant: ['gh auth', 'az account', 'az cognitiveservices'],
-  azure_aks: ['scriptjs azure-aks/azure-api.js'],
 };
 
 const LEGACY_MINIKUBE_COMMANDS = new Set(COMMANDS_WITH_CONSENT.headlamp_minikube);
 const LEGACY_AI_ASSISTANT_COMMANDS = new Set(COMMANDS_WITH_CONSENT.headlamp_ai_assistant);
-const LEGACY_AZURE_AKS_COMMANDS = new Set(COMMANDS_WITH_CONSENT.azure_aks);
 const LEGACY_CONSENT_PLUGIN_COMMANDS = new Map<string, ReadonlySet<string>>([
   ['development\0@headlamp-k8s/minikube\0minikube', LEGACY_MINIKUBE_COMMANDS],
   ['development\0@headlamp-k8s/minikube\0headlamp_minikube', LEGACY_MINIKUBE_COMMANDS],
@@ -658,7 +703,6 @@ const LEGACY_CONSENT_PLUGIN_COMMANDS = new Map<string, ReadonlySet<string>>([
     'development\0@headlamp-k8s/ai-assistantprerelease\0headlamp_ai_assistantprerelease',
     LEGACY_AI_ASSISTANT_COMMANDS,
   ],
-  ['development\0azure-aks\0azure-aks', LEGACY_AZURE_AKS_COMMANDS],
 ]);
 
 /**
@@ -695,10 +739,6 @@ export function addRunCmdConsent(pluginInfo: { name: string }): void {
     (process.env.NODE_ENV === 'development' && pluginInfo.name === 'ai-assistant');
   if (pluginIsAiAssistant) {
     commands = COMMANDS_WITH_CONSENT.headlamp_ai_assistant;
-  }
-
-  if (pluginInfo.name === 'azure-aks') {
-    commands = COMMANDS_WITH_CONSENT.azure_aks;
   }
 
   for (const command of commands) {
@@ -856,6 +896,7 @@ export function createProductCommandCapabilities(
       clusterRegistrationProviders: (policy.clusterRegistrationProviders ?? []).map(
         provider => provider.id
       ),
+      ...(policy.githubOAuth === true && { githubOAuth: true }),
     });
     capabilityRegistry.set(capability, { ...policy, webContentsId });
   }
@@ -933,6 +974,25 @@ function getPluginsScriptPath(
 }
 
 /**
+ * Sends a command event unless the window that requested the command has closed.
+ *
+ * @param event - The event that requested the command.
+ * @param channel - Channel that reports command output or completion.
+ * @param commandId - Identifier of the command being reported.
+ * @param payload - Output text or exit code.
+ */
+function sendCommandEvent(
+  event: IpcMainEvent,
+  channel: 'command-stdout' | 'command-stderr' | 'command-exit',
+  commandId: string,
+  payload: string | number | null
+) {
+  if (!event.sender.isDestroyed?.()) {
+    event.sender.send(channel, commandId, payload);
+  }
+}
+
+/**
  * Handles 'run-command' events from the renderer process.
  *
  * Spawns the requested command and sends 'command-stdout',
@@ -960,7 +1020,7 @@ export async function handleRunCommand(
   const commandId = typeof eventData?.id === 'string' ? eventData.id : undefined;
   const sendRejectedExit = (exitCode = -1) => {
     if (commandId) {
-      event.sender.send('command-exit', commandId, exitCode);
+      sendCommandEvent(event, 'command-exit', commandId, exitCode);
     }
   };
 
@@ -1036,7 +1096,12 @@ export async function handleRunCommand(
     const { getShellEnvironment } = await import('./main');
     shellEnvironment = await getShellEnvironment();
   } catch (error) {
-    console.warn('Failed to get shell environment, using process.env:', error);
+    console.error(
+      'Command environment unavailable',
+      commandFailureContext(spawnFailureReason(error))
+    );
+    sendRejectedExit(-1);
+    return;
   }
 
   // Get the command and args to run. With the correct paths for "scriptjs" commands.
@@ -1067,7 +1132,8 @@ export async function handleRunCommand(
     }
     if (!prepared.ok) {
       console.error('Plugin script unavailable', commandFailureContext(prepared.reason));
-      event.sender.send(
+      sendCommandEvent(
+        event,
         'command-stderr',
         commandData.id,
         'Plugin installation provenance is missing or invalid. Reinstall the plugin.'
@@ -1140,7 +1206,8 @@ export async function handleRunCommand(
     if (failureReason) {
       console.error('Plugin executable unavailable', commandFailureContext(failureReason));
       if (failureReason === 'missing-receipt') {
-        event.sender.send(
+        sendCommandEvent(
+          event,
           'command-stderr',
           commandData.id,
           'Plugin executable integrity metadata is missing. Update or reinstall the plugin.'
@@ -1150,14 +1217,17 @@ export async function handleRunCommand(
       return;
     }
   }
+  // Preparing a command can take seconds, so its window may have closed or its
+  // capability may have been revoked since the request.
   if (
-    commandData.capability &&
-    (capabilityRegistry.get(commandData.capability) !== registeredCapability ||
-      registeredCapability?.webContentsId !== event.sender.id ||
-      !isFromTrustedMainFrame())
+    mainWindow.isDestroyed?.() ||
+    (commandData.capability &&
+      (capabilityRegistry.get(commandData.capability) !== registeredCapability ||
+        registeredCapability?.webContentsId !== event.sender.id ||
+        !isFromTrustedMainFrame()))
   ) {
     removePreparedFiles();
-    console.error('Command capability was revoked before process creation');
+    console.error('Command was revoked before process creation');
     sendRejectedExit(-2);
     return;
   }
@@ -1174,34 +1244,36 @@ export async function handleRunCommand(
   // env var so that the Headlamp or Electron process runs the script.
   let child: ChildProcessWithoutNullStreams;
   try {
+    const env =
+      commandData.command === 'scriptjs'
+        ? { ...shellEnvironment, HEADLAMP_RUN_SCRIPT: 'true' }
+        : systemCommandEnvironment(shellEnvironment, pluginRoots);
+    if (!env.PATH && !path.isAbsolute(command)) {
+      throw new Error('The command executable search path is missing or empty.');
+    }
     child = spawn(command, args, {
       // Electron has no console on Windows, so each console program it
       // starts would open a new, visible console window.
       windowsHide: true,
       ...commandData.options,
       shell: false,
-      env: {
-        ...(registeredCapability && commandData.command !== 'scriptjs'
-          ? systemCommandEnvironment(shellEnvironment, pluginRoots)
-          : shellEnvironment),
-        ...(commandData.command === 'scriptjs' ? { HEADLAMP_RUN_SCRIPT: 'true' } : {}),
-      },
+      env,
     }) as ChildProcessWithoutNullStreams;
   } catch (error) {
     removePreparedFiles();
     const message = error instanceof Error ? error.message : String(error);
     console.error('Failed to spawn command', commandFailureContext(spawnFailureReason(error)));
-    event.sender.send('command-stderr', commandData.id, message);
-    event.sender.send('command-exit', commandData.id, -1);
+    sendCommandEvent(event, 'command-stderr', commandData.id, message);
+    sendCommandEvent(event, 'command-exit', commandData.id, -1);
     return;
   }
 
   child.stdout.on('data', (data: string | Buffer) => {
-    event.sender.send('command-stdout', commandData.id, data.toString());
+    sendCommandEvent(event, 'command-stdout', commandData.id, data.toString());
   });
 
   child.stderr.on('data', (data: string | Buffer) => {
-    event.sender.send('command-stderr', commandData.id, data.toString());
+    sendCommandEvent(event, 'command-stderr', commandData.id, data.toString());
   });
 
   let terminalEventSent = false;
@@ -1210,13 +1282,13 @@ export async function handleRunCommand(
       return;
     }
     terminalEventSent = true;
-    event.sender.send('command-exit', commandData.id, code);
+    sendCommandEvent(event, 'command-exit', commandData.id, code);
   };
 
   child.on('error', (err: Error) => {
     removePreparedFiles();
     console.error('Command process error', commandFailureContext(spawnFailureReason(err)));
-    event.sender.send('command-stderr', commandData.id, err.message);
+    sendCommandEvent(event, 'command-stderr', commandData.id, err.message);
     sendTerminalEvent(-1);
   });
 
@@ -1236,7 +1308,7 @@ export function runScript() {
   const baseDir = path.resolve(defaultPluginsDir());
   const userPluginsDir = path.resolve(defaultUserPluginsDir());
   const staticPluginsDir = path.resolve(path.join(process.resourcesPath, '.plugins'));
-  const preparedScriptsDir = path.resolve(PREPARED_PLUGIN_SCRIPTS_PATH);
+  const preparedScriptsDir = path.resolve(preparedPluginScriptsPath());
   const scriptPath = path.resolve(process.argv[1]);
 
   const isWithin = (root: string) => {
@@ -1277,6 +1349,18 @@ export interface PrivatePluginCapabilities {
     providerId: string,
     capability: string
   ): NonNullable<ProductPluginCommandPolicy['clusterRegistrationProviders']>[number] | undefined;
+  /** Authenticates a trusted main-frame request for a capability granted GitHub OAuth. */
+  authorizeGitHubOAuth(event: Electron.IpcMainInvokeEvent, capability: string): boolean;
+  /**
+   * Reports whether a capability still holds the GitHub OAuth grant for the current
+   * main-window document, for asynchronous completions without a live IPC sender.
+   */
+  isGitHubOAuthCapabilityLive(capability: string): boolean;
+}
+
+/** Returns a 128-bit bearer capability encoded without shell-sensitive characters. */
+function cryptoRandomToken(): string {
+  return crypto.randomBytes(16).toString('hex');
 }
 
 /**
@@ -1319,36 +1403,49 @@ export function setupRunCmdHandlers(
 
   let capabilityRegistrationAllowed = trustedStartUrl === undefined;
   let capabilityRegistry = new Map<string, RegisteredPluginCommandCapability>();
+  let startClusterProxy = cryptoRandomToken();
+  const isTrustedMainFrameEvent = (event: IpcMainEvent | Electron.IpcMainInvokeEvent) => {
+    if (!mainWindow || mainWindow.isDestroyed?.() || mainWindow.webContents.isDestroyed?.()) {
+      return false;
+    }
+    const frame = event.senderFrame;
+    return (
+      event.sender === mainWindow.webContents &&
+      frame !== null &&
+      frame === mainWindow.webContents.mainFrame &&
+      (trustedStartUrl === undefined || isTrustedDocumentUrl(frame.url, trustedStartUrl))
+    );
+  };
   const revokeCapabilities = () => {
     capabilityRegistrationAllowed = false;
     capabilityRegistry.clear();
+    startClusterProxy = cryptoRandomToken();
   };
-  const permissionSecrets = {
+  const commandPermissionSecrets = {
     'runCmd-minikube': cryptoRandom(),
     'runCmd-scriptjs-minikube/manage-minikube.js': cryptoRandom(),
     'runCmd-scriptjs-headlamp_minikube/manage-minikube.js': cryptoRandom(),
     'runCmd-scriptjs-headlamp_minikubeprerelease/manage-minikube.js': cryptoRandom(),
     'runCmd-gh': cryptoRandom(),
     'runCmd-az': cryptoRandom(),
-    'runCmd-scriptjs-azure-aks/azure-api.js': cryptoRandom(),
   };
 
-  const requestPermissionSecrets = () => {
+  const requestPermissionSecrets = (event: IpcMainEvent) => {
+    if (!isTrustedMainFrameEvent(event)) {
+      return;
+    }
     if (!pluginPermissionSecretsSent) {
       pluginPermissionSecretsSent = true;
-      mainWindow?.webContents.send('plugin-permission-secrets', permissionSecrets);
+      event.sender.send('plugin-permission-secrets', {
+        ...commandPermissionSecrets,
+        startClusterProxy,
+      });
     }
   };
   ipcMain.on('request-plugin-permission-secrets', requestPermissionSecrets);
 
   ipcMain.handle('register-plugin-command-capabilities', async (event, registrations: unknown) => {
-    if (
-      event.sender !== mainWindow.webContents ||
-      (trustedStartUrl !== undefined &&
-        (event.senderFrame !== mainWindow.webContents.mainFrame ||
-          !isTrustedDocumentUrl(event.senderFrame.url, trustedStartUrl))) ||
-      !capabilityRegistrationAllowed
-    ) {
+    if (!isTrustedMainFrameEvent(event) || !capabilityRegistrationAllowed) {
       return [];
     }
     capabilityRegistrationAllowed = false;
@@ -1375,6 +1472,7 @@ export function setupRunCmdHandlers(
     (_event, url, _httpResponseCode, _httpStatusText, isMainFrame) => {
       if (isMainFrame) {
         pluginPermissionSecretsSent = false;
+        startClusterProxy = cryptoRandomToken();
         capabilityRegistrationAllowed =
           trustedStartUrl === undefined || isTrustedDocumentUrl(url, trustedStartUrl);
         capabilityRegistry.clear();
@@ -1391,13 +1489,25 @@ export function setupRunCmdHandlers(
       event,
       eventData,
       mainWindow,
-      permissionSecrets,
+      commandPermissionSecrets,
       capabilityRegistry,
       trustedStartUrl,
       pluginRoots ?? defaultPluginRoots()
     );
   ipcMain.on('run-command', runCommand);
   runCmdIpcListeners.set(ipcMain, { requestPermissionSecrets, revokeCapabilities, runCommand });
+
+  setupProxyHandlers(
+    mainWindow,
+    ipcMain,
+    () => startClusterProxy,
+    async () => {
+      const { getShellEnvironment } = await import('./main');
+      return getShellEnvironment();
+    },
+    isTrustedMainFrameEvent
+  );
+
   return {
     authorizeClusterRegistration(event, providerId, capability) {
       const registered = capabilityRegistry.get(capability);
@@ -1412,6 +1522,30 @@ export function setupRunCmdHandlers(
         return undefined;
       }
       return registered.clusterRegistrationProviders?.find(provider => provider.id === providerId);
+    },
+    authorizeGitHubOAuth(event, capability) {
+      const registered =
+        typeof capability === 'string' ? capabilityRegistry.get(capability) : undefined;
+      return (
+        registered?.githubOAuth === true &&
+        registered.webContentsId === event.sender.id &&
+        event.sender === mainWindow.webContents &&
+        event.senderFrame === mainWindow.webContents.mainFrame &&
+        (trustedStartUrl === undefined ||
+          isTrustedDocumentUrl(event.senderFrame.url, trustedStartUrl))
+      );
+    },
+    isGitHubOAuthCapabilityLive(capability) {
+      // Reads the current registry and document; navigation and window close revoke.
+      const registered =
+        typeof capability === 'string' ? capabilityRegistry.get(capability) : undefined;
+      return (
+        registered?.githubOAuth === true &&
+        !mainWindow.isDestroyed() &&
+        registered.webContentsId === mainWindow.webContents.id &&
+        (trustedStartUrl === undefined ||
+          isTrustedDocumentUrl(mainWindow.webContents.mainFrame.url, trustedStartUrl))
+      );
     },
   };
 }

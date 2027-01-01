@@ -91,10 +91,15 @@ const UploadFromFilesystem = ({
       setError('');
       if (files.every(f => f.size === 0)) {
         setError(t('translation|Error: All of the files are empty.'));
+        return;
       }
 
       const texts = await Promise.all(files.map(readFileAsText));
-      const merged = texts.join('---\n');
+      const merged = texts
+        .map((text, index) =>
+          index < texts.length - 1 && text.length > 0 && !text.endsWith('\n') ? `${text}\n` : text
+        )
+        .join('---\n');
       onLoaded(merged);
     } catch (e) {
       setError((e as Error).message || t('translation|Unexpected error while reading files.'));
@@ -256,6 +261,7 @@ export function UploadDialog(props: UploadDialogProps) {
       slotProps={{
         backdrop: { sx: { backdropFilter: 'blur(2px)' } },
       }}
+      PaperProps={{ 'aria-label': t('translation|Upload File/URL') }}
     >
       <DialogContent sx={{ pt: 1 }}>
         <Tabs

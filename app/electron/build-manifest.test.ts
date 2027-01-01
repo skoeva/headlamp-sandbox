@@ -30,6 +30,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   applyBuildResources,
   applyBuildTargets,
+  applyNativeBuildVersion,
   applyPlatformMetadata,
   applyProductMetadata,
   type BuildManifest,
@@ -40,6 +41,7 @@ import {
   validateBuildManifest,
   verifyPackagedResources,
 } from '../scripts/build-manifest.ts';
+import { readMacOSAppId } from '../scripts/product-metadata.ts';
 import {
   applyEnabledByDefault,
   bundledPluginExecutablePaths,
@@ -204,6 +206,29 @@ describe('build resource validation', () => {
     expect(() => applyBuildResources({}, { resources: { mac: [resource] } })).toThrow(
       'Invalid build manifest resources.mac[0]'
     );
+  });
+
+  describe('when Windows signing is configured', () => {
+    afterEach(() => vi.unstubAllEnvs());
+
+    it.each([
+      ['HEADLAMP_WINDOWS_SIGNER', 'win', { from: './tools/windows.exe', to: 'tools/tool.exe' }],
+      ['HEADLAMP_WINDOWS_SIGNER', 'win', { from: './tools/windows-amd64', to: 'tools/tool.exe' }],
+      ['ESRP_PATH', 'common', { from: './tools/WINDOWS.EXE' }],
+    ])('with %s, rejects a %s executable that would skip it: %j', (signer, group, resource) => {
+      vi.stubEnv(signer, '/signing/tool');
+
+      expect(() => applyBuildResources({}, { resources: { [group]: [resource] } })).toThrow(
+        `Build manifest resources.${group}[0] would ship an unsigned executable`
+      );
+    });
+
+    it('accepts an executable listed through its directory', () => {
+      vi.stubEnv('HEADLAMP_WINDOWS_SIGNER', '/signing/tool');
+      const win = [{ from: './tools', to: 'tools', filter: ['tool.exe'] }];
+
+      expect(() => applyBuildResources({}, { resources: { win } })).not.toThrow();
+    });
   });
 });
 
@@ -586,8 +611,40 @@ describe('platform metadata', () => {
 });
 
 describe('product metadata', () => {
+  const invalidReleaseRepositories = [
+    '',
+    'example',
+    'example/',
+    '/desktop',
+    'example/desktop/releases',
+    'https://github.com/example/desktop',
+    'example/..',
+    '../desktop',
+    '-example/desktop',
+    'example/desktop?per_page=1',
+    'example/desktop.git',
+    'example/desktop\n',
+  ];
+
   it.each([null, [], 'manifest'])('rejects an invalid manifest value: %j', manifest => {
     expect(() => applyProductMetadata({}, manifest)).toThrow('Build manifest must be an object');
+  });
+
+  describe('macOS app ID', () => {
+    it('prefers the platform-specific app ID over the product app ID', () => {
+      expect(
+        readMacOSAppId({
+          product: { appId: 'io.example.product' },
+          platforms: { mac: { appId: 'io.example.mac' } },
+        })
+      ).toBe('io.example.mac');
+    });
+
+    it('falls back to the product app ID without a macOS override', () => {
+      expect(readMacOSAppId({ product: { appId: 'io.example.product' } })).toBe(
+        'io.example.product'
+      );
+    });
   });
 
   it('preserves the configuration when product metadata is absent', () => {
@@ -621,6 +678,7 @@ describe('product metadata', () => {
           name: 'example-desktop',
           companyName: 'Example Company',
           productName: 'Example Desktop',
+          backendAppName: 'Example backend',
           version: '1.2.3',
           appId: 'io.example.desktop',
           artifactName: '${name}-${version}.${ext}',
@@ -660,14 +718,107 @@ describe('product metadata', () => {
     });
   });
 
-  it.each(['name', 'companyName', 'productName', 'version', 'appId', 'artifactName', 'trayIcon'])(
-    'rejects a non-string product.%s',
-    field => {
-      expect(() => applyProductMetadata({}, { product: { [field]: 1 } })).toThrow(
-        `Build manifest product.${field} must be a string`
+  it('keeps the backend name out of Electron Builder identity', () => {
+    const defaults = { productName: 'Example Desktop', appId: 'io.example.desktop' };
+    expect(
+      applyProductMetadata(defaults, { product: { backendAppName: 'Example backend' } })
+    ).toEqual({ ...defaults, extraMetadata: {} });
+  });
+
+  it.each([
+    '',
+    '   ',
+    '\t',
+    'Example\nbackend',
+    'Example\rbackend',
+    'Example\0backend',
+    'Example\x7f',
+    'Exámple',
+  ])('rejects an invalid backend name during packaging: %j', backendAppName => {
+    expect(() => applyProductMetadata({}, { product: { backendAppName } })).toThrow(
+      'Build manifest product.backendAppName must be non-blank printable ASCII'
+    );
+  });
+
+  it('keeps the release repository out of Electron Builder identity', () => {
+    const defaults = { productName: 'Example Desktop', appId: 'io.example.desktop' };
+    expect(
+      applyProductMetadata(defaults, { product: { releaseRepository: 'Example-Org/desktop.app' } })
+    ).toEqual({ ...defaults, extraMetadata: {} });
+  });
+
+  // Falling back to Headlamp's releases here would send users to another product.
+  it.each(invalidReleaseRepositories)(
+    'rejects an invalid release repository during packaging: %j',
+    releaseRepository => {
+      expect(() => applyProductMetadata({}, { product: { releaseRepository } })).toThrow(
+        'Build manifest product.releaseRepository must be a GitHub owner/name pair'
       );
     }
   );
+
+  it('validates backend names when Electron Builder loads its configuration', () => {
+    const manifestFile = temporaryFile(JSON.stringify({ product: { backendAppName: '' } }));
+    // A separate process avoids Electron Builder's configuration module cache.
+    expect(() =>
+      execFileSync(
+        process.execPath,
+        [
+          '-e',
+          `
+        require('app-builder-lib/out/util/config/config')
+          .getConfig(${JSON.stringify(appPath)}, 'electron-builder.config.ts', {})
+          .catch(error => { console.error(error.message); process.exit(1); });
+      `,
+        ],
+        {
+          cwd: appPath,
+          env: { ...process.env, HEADLAMP_BUILD_MANIFEST: manifestFile },
+          stdio: 'pipe',
+        }
+      )
+    ).toThrow('Build manifest product.backendAppName');
+  });
+
+  it('declares backend name constraints in the build manifest schema', () => {
+    const schema = JSON.parse(
+      fs.readFileSync(path.join(appPath, 'app-build-manifest.schema.json'), 'utf8')
+    );
+    const validate = addFormats(new Ajv()).compile(schema);
+    expect(validate({ product: {} })).toBe(true);
+    expect(validate({ product: { backendAppName: 'Example backend' } })).toBe(true);
+    for (const backendAppName of [1, null, '', '  ', '\t', 'Example\nbackend', 'Exámple']) {
+      expect(validate({ product: { backendAppName } })).toBe(false);
+    }
+  });
+
+  it.each([
+    'name',
+    'companyName',
+    'productName',
+    'backendAppName',
+    'releaseRepository',
+    'version',
+    'appId',
+    'artifactName',
+    'trayIcon',
+  ])('rejects a non-string product.%s', field => {
+    expect(() => applyProductMetadata({}, { product: { [field]: 1 } })).toThrow(
+      `Build manifest product.${field} must be a string`
+    );
+  });
+
+  it('declares release repository constraints in the build manifest schema', () => {
+    const schema = JSON.parse(
+      fs.readFileSync(path.join(appPath, 'app-build-manifest.schema.json'), 'utf8')
+    );
+    const validate = addFormats(new Ajv()).compile(schema);
+
+    expect(validate({ product: { releaseRepository: 'Example-Org/desktop.app' } })).toBe(true);
+    for (const releaseRepository of [1, null, ...invalidReleaseRepositories]) {
+      expect(validate({ product: { releaseRepository } })).toBe(false);
+    }
+  });
 
   it('declares product company metadata in the build manifest schema', () => {
     const schema = JSON.parse(
@@ -718,13 +869,13 @@ describe('product metadata', () => {
     }
   );
 
-  it('applies a selected product manifest to the Electron Builder configuration', async () => {
+  it('applies a prerelease product manifest to the Electron Builder configuration', async () => {
     const manifestFile = temporaryFile(
       JSON.stringify({
         product: {
           name: 'example-desktop',
           productName: 'Example Desktop',
-          version: '1.2.3',
+          version: '1.2.3-rc.1',
           appId: 'io.example.desktop',
         },
       })
@@ -736,11 +887,59 @@ describe('product metadata', () => {
     expect(config.appId).toBe('io.example.desktop');
     expect(config.productName).toBe('Example Desktop');
     expect(config.buildVersion).toBe('1.2.3');
+    expect(config.mac.bundleVersion).toBe('1.2.3');
+    expect(config.mac.bundleShortVersion).toBe('1.2.3');
     expect(config.extraMetadata).toMatchObject({
       name: 'example-desktop',
       productName: 'Example Desktop',
-      version: '1.2.3',
+      version: '1.2.3-rc.1',
     });
+    expect(config.artifactName).toBe('${productName}-${version}-${os}-${arch}.${ext}');
+  });
+
+  it.each(['1.2.3-alpha.1', '1.2.3-beta.1', '1.2.3-rc.1'])(
+    'normalizes native installer versions for %s',
+    version => {
+      const input = {
+        artifactName: 'Headlamp-${version}-${os}-${arch}.${ext}',
+        mac: { artifactName: 'Headlamp-${version}.${ext}' },
+      };
+
+      expect(applyNativeBuildVersion(input, version)).toEqual({
+        ...input,
+        buildVersion: '1.2.3',
+        linux: {
+          desktop: {
+            entry: {
+              'X-AppImage-Version': version,
+            },
+          },
+        },
+        mac: {
+          artifactName: 'Headlamp-${version}.${ext}',
+          bundleShortVersion: '1.2.3',
+          bundleVersion: '1.2.3',
+        },
+      });
+    }
+  );
+
+  it('preserves stable native build configuration', () => {
+    const input = {
+      buildVersion: 'custom-build',
+      mac: { bundleVersion: '123', bundleShortVersion: '1.2.3' },
+    };
+
+    expect(applyNativeBuildVersion(input, '1.2.3')).toBe(input);
+  });
+
+  it('preserves explicit native version overrides for a prerelease', () => {
+    const input = {
+      buildVersion: '123.456',
+      mac: { bundleVersion: '456', bundleShortVersion: '1.2.3' },
+    };
+
+    expect(applyNativeBuildVersion(input, '1.2.3-rc.1')).toMatchObject(input);
   });
 });
 
@@ -950,6 +1149,81 @@ describe('packaged resource verification', () => {
 });
 
 describe('build manifest selection', () => {
+  it('validates the optional GitHub OAuth client configuration', () => {
+    const schema = JSON.parse(
+      fs.readFileSync(path.join(appPath, 'app-build-manifest.schema.json'), 'utf8')
+    );
+    const validate = addFormats(new Ajv()).compile(schema);
+    const valid = { clientId: 'Iv23liExample', clientSecret: '0123abcd' };
+    for (const [githubOAuth, isValid] of [
+      [undefined, true],
+      [valid, true],
+      [null, false],
+      [[], false],
+      ['client', false],
+      [{ clientId: 'Iv23liExample' }, false],
+      [{ ...valid, clientSecret: '' }, false],
+      [{ ...valid, clientId: 42 }, false],
+      [{ ...valid, clientId: 'bad id' }, false],
+      [{ ...valid, clientId: 'a'.repeat(257) }, false],
+      [{ ...valid, clientSecret: 'a'.repeat(257) }, false],
+      [{ ...valid, scope: 'repo' }, false],
+    ] as const) {
+      const manifest = githubOAuth === undefined ? {} : { githubOAuth };
+      expect(validate(manifest)).toBe(isValid);
+      if (isValid) expect(() => validateBuildManifest(manifest)).not.toThrow();
+      else expect(() => validateBuildManifest(manifest)).toThrow('githubOAuth');
+    }
+  });
+
+  it('loads an optional GitHub OAuth grant for exact plugin identities', () => {
+    const schema = JSON.parse(
+      fs.readFileSync(path.join(appPath, 'app-build-manifest.schema.json'), 'utf8')
+    );
+    const validate = addFormats(new Ajv()).compile(schema);
+    const policy = (pluginLocation: string, githubOAuth?: unknown) => ({
+      runCommands: [
+        {
+          environment: 'production',
+          pluginLocation,
+          plugins: [{ bundleName: 'example-plugin', packageName: '@example/plugin' }],
+          commands: [{ tool: 'examplectl', args: ['list'] }],
+          ...(githubOAuth !== undefined && { githubOAuth }),
+        },
+      ],
+    });
+
+    expect(validate(policy('shipped', true))).toBe(true);
+    expect(
+      productPluginCommandPolicies(validateBuildManifest(policy('shipped', true)), 'production')
+    ).toEqual([expect.objectContaining({ githubOAuth: true })]);
+    for (const githubOAuth of [undefined, false]) {
+      expect(validate(policy('shipped', githubOAuth))).toBe(true);
+      expect(
+        productPluginCommandPolicies(
+          validateBuildManifest(policy('shipped', githubOAuth)),
+          'production'
+        )[0]
+      ).not.toHaveProperty('githubOAuth');
+    }
+    expect(validate(policy('shipped', 'yes'))).toBe(false);
+    expect(() => validateBuildManifest(policy('shipped', 'yes'))).toThrow(
+      'runCommands[0].githubOAuth'
+    );
+    const userPolicy = {
+      runCommands: [
+        {
+          ...policy('user', true).runCommands[0],
+          environment: 'development',
+        },
+      ],
+    };
+    expect(validate(userPolicy)).toBe(false);
+    expect(() => validateBuildManifest(userPolicy)).toThrow(
+      'cannot grant GitHub OAuth to user plugins'
+    );
+  });
+
   it('loads with the native TypeScript type-stripping runtime', () => {
     const moduleUrl = pathToFileURL(path.join(appPath, 'scripts/build-manifest.ts')).href;
 
@@ -1060,6 +1334,45 @@ describe('build manifest selection', () => {
         'development:headlamp_ai_assistantprerelease:@headlamp-k8s/ai-assistantprerelease',
       ])
     );
+  });
+
+  it('does not authorize the obsolete Azure AKS package identity', () => {
+    const manifest = loadBuildManifest(DEFAULT_MANIFEST_FILE);
+    const identities = (['development', 'production'] as const).flatMap(environment =>
+      productPluginCommandPolicies(manifest, environment).map(
+        policy => `${policy.source}:${policy.bundleName}:${policy.packageName}`
+      )
+    );
+
+    expect(identities).not.toContain('development:azure-aks:azure-aks');
+  });
+
+  it('validates the optional app-owned command environment module', () => {
+    const schema = JSON.parse(
+      fs.readFileSync(path.join(appPath, 'app-build-manifest.schema.json'), 'utf8')
+    );
+    const validate = addFormats(new Ajv()).compile(schema);
+    for (const [commandEnvironment, valid] of [
+      [undefined, true],
+      ['runtime/environment.cjs', true],
+      ['runtime.v2/environment.cjs', true],
+      ['', false],
+      ['.cjs', false],
+      [null, false],
+      ['/outside.cjs', false],
+      ['C:\\outside.cjs', false],
+      ['callback.js', false],
+      ['runtime.cjs/../outside.cjs', false],
+      ['runtime/.plugins/environment.cjs', false],
+      ['.plugins/environment.cjs', false],
+      ['D:outside.cjs', false],
+      ['a\0.cjs', false],
+    ] as const) {
+      const manifest = commandEnvironment === undefined ? {} : { commandEnvironment };
+      expect(validate(manifest)).toBe(valid);
+      if (valid) expect(() => validateBuildManifest(manifest)).not.toThrow();
+      else expect(() => validateBuildManifest(manifest)).toThrow('commandEnvironment');
+    }
   });
 
   it('requires schema command arguments to contain a non-whitespace character', () => {

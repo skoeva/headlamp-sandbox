@@ -3,7 +3,7 @@ title: Publishing Plugins
 sidebar_label: Publishing
 ---
 
-Headlamp at its core does not have a way to make plugins discoverable or to list them to the user. However, the desktop version of Headlamp ships with the [Plugin Catalog](URL_FOR_PLUGIN) plugin, which does provide a way for users to list Headlamp plugins from [ArtifactHub](https://artifacthub.io), install and remove them.
+Headlamp at its core does not have a way to make plugins discoverable or to list them to the user. However, the desktop version of Headlamp ships with the [Plugin Catalog](https://github.com/headlamp-k8s/plugins/tree/main/plugin-catalog) plugin, which does provide a way for users to list Headlamp plugins from [ArtifactHub](https://artifacthub.io), install and remove them.
 
 This section of the docs is a guide for how to publish a Headlamp plugin to ArtifactHub.
 
@@ -65,7 +65,7 @@ annotations:
   headlamp/plugin/distro-compat: <Compatibility of your plugin>
 ```
 
-Replace the placeholders with appropriate values. For more information, refer to the [Artifact Hub documentation](https://artifacthub.io/docs/topics/annotations/headlamp/). A sample configuration can be found [here](https://github.com/headlamp-k8s/plugins/blob/main/opencost/artifacthub-pkg.yml).
+Replace the placeholders with appropriate values. For more information, refer to the [Artifact Hub documentation](https://artifacthub.io/docs/topics/annotations/headlamp/). A sample configuration can be found [here](https://github.com/headlamp-k8s/plugins/blob/main/opencost/0.1.3/artifacthub-pkg.yml).
 
 ## Step 4: Push Changes to GitHub
 

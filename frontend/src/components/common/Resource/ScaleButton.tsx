@@ -129,7 +129,8 @@ const Input = styled(OutlinedInput)({
 
 function ScaleDialog(props: ScaleDialogProps) {
   const { open, resource, onClose, onSave } = props;
-  const [numReplicas, setNumReplicas] = React.useState<number>(getNumReplicas());
+  // The count entered by the user, or null while they haven't changed it.
+  const [enteredNumReplicas, setEnteredNumReplicas] = React.useState<number | null>(null);
   const { t } = useTranslation(['translation']);
   const theme = useTheme();
   const desiredNumReplicasLabel = 'desired-number-replicas-label';
@@ -145,9 +146,20 @@ function ScaleDialog(props: ScaleDialogProps) {
   }
 
   const currentNumReplicas = getNumReplicas();
+  // Follow the current count until the user enters their own.
+  const numReplicas = enteredNumReplicas ?? currentNumReplicas;
+
+  // The dialog stays mounted while it's closed, so forget the entered count each time it opens.
+  const handleEnter = () => setEnteredNumReplicas(null);
 
   return (
-    <Dialog open={open} onClose={onClose} fullWidth maxWidth="sm">
+    <Dialog
+      open={open}
+      onClose={onClose}
+      TransitionProps={{ onEnter: handleEnter }}
+      fullWidth
+      maxWidth="sm"
+    >
       <DialogTitle>{t('Scale Replicas')}</DialogTitle>
       <DialogContent
         sx={{
@@ -169,11 +181,13 @@ function ScaleDialog(props: ScaleDialogProps) {
                 {t('translation|Desired number of replicas:')}
               </DialogContentText>
             </Grid>
-            <Grid item spacing={2} sm="auto" sx={{ padding: '6px', textAlign: 'left' }}>
+            <Grid item sm="auto" sx={{ padding: '6px', textAlign: 'left' }}>
               <Fab
                 size="small"
                 color="secondary"
-                onClick={() => setNumReplicas(numReplicas => Math.max(0, numReplicas - 1))}
+                onClick={() =>
+                  setEnteredNumReplicas(entered => Math.max(0, (entered ?? currentNumReplicas) - 1))
+                }
                 aria-label={t('translation|Decrement')}
                 disabled={numReplicas <= 0}
                 sx={{ boxShadow: 'none' }}
@@ -185,7 +199,10 @@ function ScaleDialog(props: ScaleDialogProps) {
                 type="number"
                 value={numReplicas}
                 sx={{ marginLeft: '6px', marginRight: '6px' }}
-                onChange={e => setNumReplicas(Math.max(0, Number(e.target.value)))}
+                onChange={e => {
+                  const parsed = parseInt(e.target.value, 10);
+                  setEnteredNumReplicas(isNaN(parsed) ? 0 : Math.max(0, parsed));
+                }}
                 aria-labelledby={desiredNumReplicasLabel}
                 inputProps={{
                   min: 0,
@@ -196,7 +213,9 @@ function ScaleDialog(props: ScaleDialogProps) {
               <Fab
                 size="small"
                 color="secondary"
-                onClick={() => setNumReplicas(numReplicas => numReplicas + 1)}
+                onClick={() =>
+                  setEnteredNumReplicas(entered => (entered ?? currentNumReplicas) + 1)
+                }
                 aria-label={t('translation|Increment')}
                 sx={{ boxShadow: 'none' }}
               >

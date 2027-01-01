@@ -39,9 +39,11 @@ vi.mock('../common/Resource', () => ({
 }));
 
 const pdb = {
+  metadata: { generation: 1 },
   spec: { minAvailable: 2, maxUnavailable: 1 },
   selectors: ['app=nginx'],
   status: {
+    observedGeneration: 1,
     disruptionsAllowed: 3,
     currentHealthy: 4,
     desiredHealthy: 4,
@@ -84,6 +86,64 @@ describe('PDBDetails', () => {
     expect(names).toContain('Status');
   });
 
+  it('says an empty selector matches all pods in the namespace', () => {
+    render(
+      <TestContext routerMap={{ namespace: 'default', name: 'my-pdb' }}>
+        <PDBDetails />
+      </TestContext>
+    );
+
+    const props = mockDetailsGrid.mock.calls[0][0];
+    const selectorRow = (item: any) =>
+      props.extraInfo(item).find((f: any) => String(f.name).endsWith('Selector'));
+
+    const emptySelector = { ...pdb, spec: { ...pdb.spec, selector: {} }, selectors: [] };
+    const { container } = render(<>{selectorRow(emptySelector).value}</>);
+    expect(container.textContent).toBe('All pods in the namespace');
+
+    const noSelector = { ...pdb, selectors: [] };
+    const { container: noSelectorContainer } = render(<>{selectorRow(noSelector).value}</>);
+    expect(noSelectorContainer.textContent).toBe('');
+  });
+
+  it('displays fresh status after the controller catches up', () => {
+    render(
+      <TestContext>
+        <PDBDetails />
+      </TestContext>
+    );
+
+    const { extraInfo } = mockDetailsGrid.mock.calls[0][0];
+    const metadata = { generation: 2 };
+    const statusRow = (status: typeof pdb.status) =>
+      extraInfo({ ...pdb, metadata, status }).find((row: { name: string }) =>
+        row.name.endsWith('Status')
+      ).value;
+    const { container, rerender } = render(<>{statusRow(pdb.status)}</>);
+    expect(container).toHaveTextContent('Pending');
+    expect(container).not.toHaveTextContent('Allowed disruptions');
+
+    rerender(<>{statusRow({ observedGeneration: 2, disruptionsAllowed: 0 })}</>);
+    expect(container).toHaveTextContent('Allowed disruptions:0');
+    expect(container).toHaveTextContent('Total:N/A');
+    expect(container).not.toHaveTextContent('Pending');
+  });
+
+  it('shows N/A when no status has been reported', () => {
+    render(
+      <TestContext routerMap={{ namespace: 'default', name: 'my-pdb' }}>
+        <PDBDetails />
+      </TestContext>
+    );
+
+    const props = mockDetailsGrid.mock.calls[0][0];
+    const unpopulated = { selectors: [] } as any;
+    const status = props
+      .extraInfo(unpopulated)
+      .find((row: { name: string }) => row.name.endsWith('Status'));
+    expect(status.value).toBe('N/A');
+  });
+
   it('returns nothing from extraInfo when there is no item', () => {
     render(
       <TestContext routerMap={{ namespace: 'default', name: 'my-pdb' }}>
@@ -93,5 +153,28 @@ describe('PDBDetails', () => {
 
     const props = mockDetailsGrid.mock.calls[0][0];
     expect(props.extraInfo(null)).toBeFalsy();
+  });
+
+  it('shows the unhealthy pod eviction policy only when it is set', () => {
+    render(
+      <TestContext routerMap={{ namespace: 'default', name: 'my-pdb' }}>
+        <PDBDetails />
+      </TestContext>
+    );
+
+    const props = mockDetailsGrid.mock.calls[0][0];
+    const policyRow = (item: any) =>
+      props
+        .extraInfo(item)
+        .find((f: any) => String(f.name).endsWith('Unhealthy Pod Eviction Policy'));
+
+    const withPolicy = policyRow({
+      ...pdb,
+      spec: { ...pdb.spec, unhealthyPodEvictionPolicy: 'AlwaysAllow' },
+    });
+    expect(withPolicy.value).toBe('AlwaysAllow');
+    expect(withPolicy.hide).toBe(false);
+
+    expect(policyRow(pdb).hide).toBe(true);
   });
 });
